@@ -5,8 +5,8 @@ use transiograms_core::rng::{splitmix, tag};
 use transiograms_core::{Code, Grid, MISSING, Realizations, Result, Snapped, Stream, memory};
 use transiograms_transiogram::{Table, TransitionModel};
 
-use crate::conditional::resolve;
-use crate::search::Search;
+use crate::conditional::resolve_flat;
+use crate::search::{EarlySparse, FastIjk, HardPoint, Search};
 use crate::{Neighbourhood, Options};
 
 const WHAT: &str = "MCRF simulation";
@@ -91,6 +91,17 @@ pub fn simulate(
     })();
     memory::check_opt(peak, opts.memory, WHAT)?;
 
+    if n == 0 {
+        return Ok(Realizations {
+            n: 0,
+            n_cells,
+            k,
+            codes: Vec::new(),
+            corrected: Vec::new(),
+            objective: Vec::new(),
+        });
+    }
+
     let Table {
         offsets,
         closeness,
@@ -102,8 +113,44 @@ pub fn simulate(
         flat.extend_from_slice(t.as_slice());
     }
     drop(transition);
-    let transition = |t: u32| &flat[t as usize * k * k..(t as usize + 1) * k * k];
-    let search = Search::new(&offsets, grid, opts.neighbourhood);
+
+    let early_lut_cap = opts.memory.map(|budget| {
+        let flat_bytes = m64.saturating_mul(k64.saturating_mul(k64).saturating_mul(8));
+        let out_bytes = n64
+            .saturating_mul(n_cells as u64)
+            .saturating_mul(size_of::<Code>() as u64);
+        let scratch_bytes = n64.saturating_mul(
+            found
+                .saturating_mul(size_of::<(u32, Code)>() as u64)
+                .saturating_add(k64.saturating_mul(8)),
+        );
+        let cutoff = EarlySparse::cutoff_for(m, n_cells) as u64;
+        let list_bytes = n64
+            .saturating_mul(cutoff)
+            .saturating_mul(size_of::<HardPoint>() as u64);
+        let search_upper = m64.saturating_mul(21);
+        let running_need = out_bytes
+            .saturating_add(flat_bytes)
+            .saturating_add(search_upper)
+            .saturating_add(scratch_bytes)
+            .saturating_add(list_bytes);
+        let build_need = flat_bytes
+            .saturating_add(m64.saturating_mul(offset_bytes))
+            .saturating_add(search_upper);
+        budget
+            .saturating_sub(running_need)
+            .min(budget.saturating_sub(build_need))
+    });
+    let early_sparse = EarlySparse::try_new(
+        &offsets,
+        grid,
+        opts.neighbourhood,
+        hard.cells.len(),
+        early_lut_cap,
+    );
+
+    let search = Search::from_offsets(offsets, grid, opts.neighbourhood);
+    let fast_ijk = FastIjk::new(grid);
     let p = &model.proportions;
 
     let mut out = vec![MISSING; n * n_cells];
@@ -116,16 +163,52 @@ pub fn simulate(
             let mut draw = Stream::new(opts.seed, &[r, tag::DRAW]);
             let mut found = Vec::with_capacity(search.capacity());
             let mut probabilities = vec![0.0; k];
+            let mut informed_list: Vec<HardPoint> = if let Some(ref early) = early_sparse {
+                let mut list = Vec::with_capacity(early.cutoff());
+                for (&cell, &code) in hard.cells.iter().zip(&hard.codes) {
+                    let c = fast_ijk.ijk(cell);
+                    list.push(HardPoint {
+                        ijk: [c[0] as i32, c[1] as i32, c[2] as i32],
+                        code,
+                    });
+                }
+                list
+            } else {
+                Vec::new()
+            };
+            let mut use_sparse = early_sparse.is_some();
+
             for i in 0..path.len() {
                 let cell = path.at(i) as usize;
-                if cell >= n_cells || codes[cell] != MISSING || mask.is_some_and(|m| !m[cell]) {
+                if cell >= n_cells || codes[cell] != MISSING || mask.is_some_and(|ms| !ms[cell]) {
                     continue;
                 }
-                search.find(grid.ijk(cell), codes, &mut found);
-                resolve(p, &found, transition, &mut probabilities);
-                codes[cell] = draw.categorical(&probabilities) as Code;
+                let ijk = fast_ijk.ijk(cell);
+                if use_sparse {
+                    let early = early_sparse.as_ref().expect("use_sparse implies Some");
+                    early.find(&informed_list, ijk, &mut found);
+                    resolve_flat(p, &found, &flat, &mut probabilities);
+                    let drawn = draw.categorical(&probabilities) as Code;
+                    codes[cell] = drawn;
+                    informed_list.push(HardPoint {
+                        ijk: [ijk[0] as i32, ijk[1] as i32, ijk[2] as i32],
+                        code: drawn,
+                    });
+                    if informed_list.len() >= early.cutoff() {
+                        use_sparse = false;
+                        informed_list = Vec::new();
+                    }
+                } else {
+                    search.find_at(cell, ijk, codes, &mut found);
+                    resolve_flat(p, &found, &flat, &mut probabilities);
+                    codes[cell] = draw.categorical(&probabilities) as Code;
+                }
             }
         });
+
+    drop(early_sparse);
+    drop(search);
+    drop(flat);
 
     Ok(Realizations {
         n,
