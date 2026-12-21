@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use transiograms_core::{
-    Code, Direction, EmptyRow, Mat, Projection, RateMatrix, Result, SequenceSet, TransitionMatrix,
+    Code, Direction, EmptyRow, MISSING, Mat, Projection, RateMatrix, Result, SequenceSet,
+    TransitionMatrix,
     error::{check_non_negative, check_positive},
     invalid,
     matrix::normalise_rows,
@@ -81,18 +82,14 @@ pub(crate) fn sequences(seqs: &SequenceSet, opts: &FitOptions) -> Result<Vec<Vec
     }
 }
 
-fn tally_by<T>(seqs: &[Vec<T>], m: usize, code: impl Fn(&T) -> Code) -> Mat {
+pub(crate) fn tally(sequences: &[Vec<Code>], m: usize) -> Mat {
     let mut c = Mat::zeros(m, m);
-    for s in seqs {
+    for s in sequences {
         for w in s.windows(2) {
-            c[(code(&w[0]) as usize, code(&w[1]) as usize)] += 1.0;
+            c[(w[0] as usize, w[1] as usize)] += 1.0;
         }
     }
     c
-}
-
-pub(crate) fn tally(sequences: &[Vec<Code>], m: usize) -> Mat {
-    tally_by(sequences, m, |&c| c)
 }
 
 pub(crate) fn embedded_fit(opts: &FitOptions) -> bool {
@@ -205,21 +202,92 @@ impl MarkovChain {
         match opts.kind {
             Kind::Embedded => {
                 check_non_negative(opts.gap, "gap")?;
-                let merged = seqs.beds(opts.direction, opts.gap, true);
-                let mut exposure = vec![0.0; m];
-                for bed in merged.iter().flatten() {
-                    exposure[bed.code as usize] += bed.thickness;
+                struct EmbeddedTally {
+                    exposure: Vec<f64>,
+                    merged: Mat,
+                    raw: Option<Mat>,
+                    prev: Option<(usize, f64)>,
                 }
+                impl EmbeddedTally {
+                    #[inline]
+                    fn flush(&mut self) {
+                        if let Some((p, bed_thick)) = self.prev.take() {
+                            self.exposure[p] += bed_thick;
+                        }
+                    }
+
+                    #[inline]
+                    fn push(&mut self, code: usize, thick: f64) {
+                        match &mut self.prev {
+                            Some((p, bed_thick)) => {
+                                if let Some(rc) = &mut self.raw {
+                                    rc[(*p, code)] += 1.0;
+                                }
+                                if *p == code {
+                                    *bed_thick += thick;
+                                } else {
+                                    self.exposure[*p] += *bed_thick;
+                                    self.merged[(*p, code)] += 1.0;
+                                    *p = code;
+                                    *bed_thick = thick;
+                                }
+                            }
+                            None => {
+                                self.prev = Some((code, thick));
+                            }
+                        }
+                    }
+                }
+                let mut acc = EmbeddedTally {
+                    exposure: vec![0.0; m],
+                    merged: Mat::zeros(m, m),
+                    raw: opts.self_transitions.then(|| Mat::zeros(m, m)),
+                    prev: None,
+                };
+                for hole in &seqs.holes {
+                    let n = hole.codes.len();
+                    match opts.direction {
+                        Direction::Down => {
+                            for i in 0..n {
+                                let c = hole.codes[i];
+                                if c == MISSING {
+                                    acc.flush();
+                                    continue;
+                                }
+                                if acc.prev.is_some() && hole.from[i] - hole.to[i - 1] > opts.gap {
+                                    acc.flush();
+                                }
+                                acc.push(c as usize, hole.to[i] - hole.from[i]);
+                            }
+                        }
+                        Direction::Up => {
+                            for i in (0..n).rev() {
+                                let c = hole.codes[i];
+                                if c == MISSING {
+                                    acc.flush();
+                                    continue;
+                                }
+                                if acc.prev.is_some() && hole.from[i + 1] - hole.to[i] > opts.gap {
+                                    acc.flush();
+                                }
+                                acc.push(c as usize, (-hole.from[i]) - (-hole.to[i]));
+                            }
+                        }
+                    }
+                    acc.flush();
+                }
+                let EmbeddedTally {
+                    exposure,
+                    merged: merged_counts,
+                    raw: counts,
+                    ..
+                } = acc;
                 if let Some(j) = exposure.iter().position(|&t| t <= 0.0) {
                     return invalid(format!(
                         "category {j} is absent from the data; give data for every category or fewer categories"
                     ));
                 }
                 let a = opts.pseudocount;
-                let merged_counts = tally_by(&merged, m, |b| b.code);
-                let counts = opts
-                    .self_transitions
-                    .then(|| tally_by(&seqs.beds(opts.direction, opts.gap, false), m, |b| b.code));
                 let transition = TransitionMatrix::from_counts(
                     counts.as_ref().unwrap_or(&merged_counts),
                     a,

@@ -1,6 +1,6 @@
 //! Statistical tests on transition counts.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use transiograms_core::special::chi2_sf;
@@ -273,27 +273,7 @@ impl MarkovChain {
     }
 }
 
-/// Tallies of `(history, next)` over every position `t >= skip` of every sequence, the history
-/// being the `order` codes before `t`.
-fn history_counts(
-    seqs: &[Vec<Code>],
-    m: usize,
-    order: usize,
-    skip: usize,
-) -> BTreeMap<Vec<Code>, Vec<f64>> {
-    let mut out: BTreeMap<Vec<Code>, Vec<f64>> = BTreeMap::new();
-    for s in seqs {
-        for t in skip.max(order)..s.len() {
-            let row = out
-                .entry(s[t - order..t].to_vec())
-                .or_insert_with(|| vec![0.0; m]);
-            row[s[t] as usize] += 1.0;
-        }
-    }
-    out
-}
-
-/// Raises unless the `history_counts` tables of `order` (`copies` of them) plus `extra` bytes fit
+/// Raises unless the history tables of `order` (`copies` of them) plus `extra` bytes fit
 /// the memory budget.
 fn check_histories(
     seqs: &[Vec<Code>],
@@ -307,7 +287,7 @@ fn check_histories(
         .map(|s| s.len().saturating_sub(order) as u64)
         .sum();
     // Per distinct history (at most one per position): its key, its row, two Vec headers and a
-    // B-tree slot.
+    // map slot.
     let needed = memory::product(&[order as u64, 4])
         .and_then(|key| memory::sum(&[key, memory::product(&[m as u64, 8])?, 80]))
         .and_then(|per| memory::product(&[per, positions, copies]))
@@ -337,39 +317,85 @@ fn fixed_order_test(
              transitions; lower the order"
         ));
     }
-    check_histories(seqs, m, order, 2, (n_hist * m * 8) as u64)?;
-    let fine = history_counts(seqs, m, order, order);
-    if fine.is_empty() {
+    if transitions == 0 {
         return invalid(format!(
             "no run is longer than {order} steps; give longer sequences"
         ));
     }
-    let mut coarse: BTreeMap<&[Code], (Vec<f64>, usize)> = BTreeMap::new();
-    for (s, row) in &fine {
-        let (c, rows) = coarse.entry(&s[1..]).or_insert_with(|| (vec![0.0; m], 0));
-        *rows += 1;
-        for j in 0..m {
-            c[j] += row[j];
+    check_histories(seqs, m, order, 2, (n_hist * m * 8) as u64)?;
+    let n_coarse = n_hist / m;
+    let mut fine = vec![0.0f64; n_hist * m];
+    for s in seqs {
+        if s.len() <= order {
+            continue;
+        }
+        let mut idx = 0usize;
+        for &code in &s[..order] {
+            idx = idx * m + code as usize;
+        }
+        for t in order..s.len() {
+            let next = s[t] as usize;
+            fine[idx * m + next] += 1.0;
+            idx = (idx - (s[t - order] as usize) * n_coarse) * m + next;
+        }
+    }
+    let mut coarse = vec![0.0f64; n_coarse * m];
+    let mut coarse_rows = vec![0usize; n_coarse];
+    let mut row_totals = vec![0.0f64; n_hist];
+    for c0 in 0..m {
+        let base_h = c0 * n_coarse;
+        for c_idx in 0..n_coarse {
+            let h = base_h + c_idx;
+            let row = &fine[h * m..(h + 1) * m];
+            let rt: f64 = row.iter().sum();
+            if rt > 0.0 {
+                row_totals[h] = rt;
+                coarse_rows[c_idx] += 1;
+                let c_row = &mut coarse[c_idx * m..(c_idx + 1) * m];
+                for j in 0..m {
+                    c_row[j] += row[j];
+                }
+            }
+        }
+    }
+    let mut coarse_totals = vec![0.0f64; n_coarse];
+    let mut df = 0usize;
+    for c_idx in 0..n_coarse {
+        let rows = coarse_rows[c_idx];
+        if rows > 0 {
+            let c_row = &coarse[c_idx * m..(c_idx + 1) * m];
+            let mut ct = 0.0;
+            let mut pos_cols = 0usize;
+            for &v in c_row {
+                ct += v;
+                if v > 0.0 {
+                    pos_cols += 1;
+                }
+            }
+            coarse_totals[c_idx] = ct;
+            df += rows.saturating_sub(1) * pos_cols.saturating_sub(1);
         }
     }
     let mut expected = Mat::zeros(n_hist, m);
+    let exp_slice = expected.as_mut_slice();
     let mut acc = StatAcc::new(method);
-    for (s, row) in &fine {
-        let c = &coarse[&s[1..]].0;
-        let (ct, rt): (f64, f64) = (c.iter().sum(), row.iter().sum());
-        let row_idx = s.iter().fold(0usize, |a, &code| a * m + code as usize);
-        for j in 0..m {
-            let e = rt * c[j] / ct;
-            expected[(row_idx, j)] = e;
-            acc.push(row[j], e);
+    for c0 in 0..m {
+        let base_h = c0 * n_coarse;
+        for c_idx in 0..n_coarse {
+            let h = base_h + c_idx;
+            let rt = row_totals[h];
+            if rt > 0.0 {
+                let ct = coarse_totals[c_idx];
+                let c_row = &coarse[c_idx * m..(c_idx + 1) * m];
+                let f_row = &fine[h * m..(h + 1) * m];
+                for j in 0..m {
+                    let e = rt * c_row[j] / ct;
+                    exp_slice[j * n_hist + h] = e;
+                    acc.push(f_row[j], e);
+                }
+            }
         }
     }
-    let df: usize = coarse
-        .values()
-        .map(|(c, rows)| {
-            rows.saturating_sub(1) * c.iter().filter(|&&v| v > 0.0).count().saturating_sub(1)
-        })
-        .sum();
     let name = if order == 1 {
         "independence".to_string()
     } else {
@@ -454,6 +480,23 @@ pub fn order_test(
     }
 }
 
+fn rows_log_likelihood(rows: &[usize], m: usize) -> f64 {
+    let mut ll = 0.0;
+    for row in rows.chunks_exact(m) {
+        let tot: usize = row.iter().sum();
+        if tot > 0 {
+            let tot_f = tot as f64;
+            for &c in row {
+                if c > 0 {
+                    let cf = c as f64;
+                    ll += cf * (cf / tot_f).ln();
+                }
+            }
+        }
+    }
+    ll
+}
+
 /// Fixed only. Every order is fitted on the same transitions: the first `max_order` states of
 /// every run are dropped.
 pub fn select_order(seqs: &SequenceSet, opts: &FitOptions, max_order: usize) -> Result<OrderTable> {
@@ -479,31 +522,113 @@ pub fn select_order(seqs: &SequenceSet, opts: &FitOptions, max_order: usize) -> 
             "no run is longer than {max_order} steps; give longer sequences"
         ));
     }
+    let mut log_likelihood = vec![0.0f64; max_order + 1];
+    let dense_hist = u32::try_from(max_order)
+        .ok()
+        .and_then(|o| m.checked_pow(o))
+        .filter(|&h| h <= n && h.checked_mul(m).is_some());
+    if let Some(n_hist) = dense_hist {
+        let mut counts = vec![0usize; n_hist * m];
+        if max_order == 0 {
+            for seq in &s {
+                for &code in seq {
+                    counts[code as usize] += 1;
+                }
+            }
+        } else {
+            let stride = n_hist / m;
+            for seq in &s {
+                if seq.len() <= max_order {
+                    continue;
+                }
+                let mut idx = 0usize;
+                for &code in &seq[..max_order] {
+                    idx = idx * m + code as usize;
+                }
+                for t in max_order..seq.len() {
+                    let next = seq[t] as usize;
+                    counts[idx * m + next] += 1;
+                    idx = (idx - (seq[t - max_order] as usize) * stride) * m + next;
+                }
+            }
+        }
+        let mut cur_hist = n_hist;
+        for k in (0..=max_order).rev() {
+            log_likelihood[k] = rows_log_likelihood(&counts[..cur_hist * m], m);
+            if k > 0 {
+                let next_hist = cur_hist / m;
+                let block = next_hist * m;
+                for c0 in 1..m {
+                    let src_base = c0 * block;
+                    for i in 0..block {
+                        counts[i] += counts[src_base + i];
+                    }
+                }
+                cur_hist = next_hist;
+            }
+        }
+    } else {
+        let mut map: HashMap<&[Code], usize> = HashMap::new();
+        let mut rows: Vec<usize> = Vec::new();
+        for seq in &s {
+            for t in max_order..seq.len() {
+                let key = &seq[t - max_order..t];
+                let row_idx = *map.entry(key).or_insert_with(|| {
+                    let id = rows.len() / m;
+                    rows.resize(rows.len() + m, 0);
+                    id
+                });
+                rows[row_idx * m + seq[t] as usize] += 1;
+            }
+        }
+        for k in (0..=max_order).rev() {
+            log_likelihood[k] = rows_log_likelihood(&rows, m);
+            if k > 1 {
+                let mut next_map: HashMap<&[Code], usize> = HashMap::with_capacity(map.len());
+                let mut next_rows: Vec<usize> = Vec::new();
+                for (key, row_idx) in map {
+                    let coarse_key = &key[1..];
+                    let dst_idx = *next_map.entry(coarse_key).or_insert_with(|| {
+                        let id = next_rows.len() / m;
+                        next_rows.resize(next_rows.len() + m, 0);
+                        id
+                    });
+                    let src = &rows[row_idx * m..(row_idx + 1) * m];
+                    let dst = &mut next_rows[dst_idx * m..(dst_idx + 1) * m];
+                    for j in 0..m {
+                        dst[j] += src[j];
+                    }
+                }
+                map = next_map;
+                rows = next_rows;
+            } else if k == 1 {
+                let mut totals = vec![0usize; m];
+                for row in rows.chunks_exact(m) {
+                    for j in 0..m {
+                        totals[j] += row[j];
+                    }
+                }
+                rows = totals;
+                map.clear();
+            }
+        }
+    }
+    let ln_n = (n as f64).ln();
     let mut t = OrderTable {
-        orders: vec![],
-        log_likelihood: vec![],
-        n_params: vec![],
-        aic: vec![],
-        bic: vec![],
+        orders: Vec::with_capacity(max_order + 1),
+        log_likelihood: Vec::with_capacity(max_order + 1),
+        n_params: Vec::with_capacity(max_order + 1),
+        aic: Vec::with_capacity(max_order + 1),
+        bic: Vec::with_capacity(max_order + 1),
         n_transitions: n,
     };
-    for k in 0..=max_order {
-        let ll: f64 = history_counts(&s, m, k, max_order)
-            .values()
-            .map(|row| {
-                let tot: f64 = row.iter().sum();
-                row.iter()
-                    .filter(|&&c| c > 0.0)
-                    .map(|&c| c * (c / tot).ln())
-                    .sum::<f64>()
-            })
-            .sum();
+    for (k, ll) in log_likelihood.into_iter().enumerate() {
         let np = n_params(k).expect("bounded by n_params(max_order)");
         t.orders.push(k);
         t.log_likelihood.push(ll);
         t.n_params.push(np);
         t.aic.push(-2.0 * ll + 2.0 * np as f64);
-        t.bic.push(-2.0 * ll + np as f64 * (n as f64).ln());
+        t.bic.push(-2.0 * ll + np as f64 * ln_n);
     }
     Ok(t)
 }
@@ -556,4 +681,59 @@ pub fn homogeneity_test(
         }
     }
     Ok(acc.finish("homogeneity", df, expected))
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use transiograms_core::{Direction, Stream};
+
+    fn ref_ll(seqs: &[Vec<Code>], m: usize, order: usize, skip: usize) -> f64 {
+        let mut map: BTreeMap<&[Code], Vec<f64>> = BTreeMap::new();
+        for s in seqs {
+            for t in skip.max(order)..s.len() {
+                let row = map.entry(&s[t - order..t]).or_insert_with(|| vec![0.0; m]);
+                row[s[t] as usize] += 1.0;
+            }
+        }
+        map.values()
+            .map(|row| {
+                let tot: f64 = row.iter().sum();
+                row.iter()
+                    .filter(|&&c| c > 0.0)
+                    .map(|&c| c * (c / tot).ln())
+                    .sum::<f64>()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn select_order_dense_sparse_and_zero_match_reference() {
+        let m = 4;
+        let mut st = Stream::new(123, &[]);
+        let seq1: Vec<Code> = (0..60).map(|_| st.below(m as u64) as Code).collect();
+        let seq2: Vec<Code> = (0..50).map(|_| st.below(m as u64) as Code).collect();
+        let raw = vec![seq1, seq2];
+        let seqs = SequenceSet::from_regular(&raw, m).unwrap();
+        let opts = FitOptions {
+            kind: Kind::Fixed { step: 1.0 },
+            direction: Direction::Down,
+            ..Default::default()
+        };
+        // max_order = 0 (dense, trivial), 2 (dense: 4^2 = 16 <= 106), 5 (sparse: 4^5 = 1024 > 100)
+        for max_order in [0, 2, 5] {
+            let table = select_order(&seqs, &opts, max_order).unwrap();
+            assert_eq!(table.orders.len(), max_order + 1);
+            for k in 0..=max_order {
+                let want = ref_ll(&raw, m, k, max_order);
+                assert!(
+                    (table.log_likelihood[k] - want).abs() < 1e-11,
+                    "max_order={max_order} k={k}: got {}, want {want}",
+                    table.log_likelihood[k]
+                );
+            }
+        }
+    }
 }

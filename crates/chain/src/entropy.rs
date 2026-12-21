@@ -31,10 +31,14 @@ impl MarkovChain {
         let p = self.transition.matrix();
         let nu = self.transition.stationary()?;
         let post: Vec<f64> = (0..m).map(|i| h(p.row(i).iter().copied())).collect();
-        let r = self
-            .counts
-            .clone()
-            .unwrap_or_else(|| Mat::from_fn(m, m, |i, j| nu[i] * p[(i, j)]));
+        let owned_r;
+        let r: &Mat = match &self.counts {
+            Some(c) => c,
+            None => {
+                owned_r = Mat::from_fn(m, m, |i, j| nu[i] * p[(i, j)]);
+                &owned_r
+            }
+        };
         let pre: Vec<f64> = (0..m)
             .map(|j| {
                 let s: f64 = r.column(j).sum();

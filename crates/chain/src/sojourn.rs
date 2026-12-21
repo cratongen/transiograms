@@ -50,17 +50,35 @@ pub fn sojourn(seqs: &SequenceSet, direction: Direction, gap: f64) -> Sojourn {
     s
 }
 
+#[inline]
 fn ks_exponential(x: &mut [f64]) -> f64 {
-    x.sort_by(f64::total_cmp);
-    let n = x.len() as f64;
-    let mean = x.iter().sum::<f64>() / n;
-    x.iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            let f = 1.0 - (-v / mean).exp();
-            ((i + 1) as f64 / n - f).max(f - i as f64 / n)
-        })
-        .fold(0.0, f64::max)
+    let len = x.len();
+    if len == 2 {
+        let (a, b) = if x[0].total_cmp(&x[1]).is_le() {
+            (x[0], x[1])
+        } else {
+            (x[1], x[0])
+        };
+        let neg_inv_mean = -2.0 / (a + b);
+        let f0 = 1.0 - (a * neg_inv_mean).exp();
+        let f1 = 1.0 - (b * neg_inv_mean).exp();
+        let d0 = (0.5 - f0).max(f0);
+        let d1 = (1.0 - f1).max(f1 - 0.5);
+        return d0.max(d1).max(0.0);
+    }
+    x.sort_unstable_by(f64::total_cmp);
+    let n = len as f64;
+    let inv_n = 1.0 / n;
+    let sum: f64 = x.iter().sum();
+    let neg_inv_mean = -n / sum;
+    let mut d = 0.0f64;
+    for (i, &v) in x.iter().enumerate() {
+        let f = 1.0 - (v * neg_inv_mean).exp();
+        let lo = i as f64 * inv_n;
+        let hi = (i + 1) as f64 * inv_n;
+        d = d.max((hi - f).max(f - lo));
+    }
+    d
 }
 
 impl Sojourn {
@@ -76,7 +94,7 @@ impl Sojourn {
             .copied()
             .zip(self.open[c].iter().copied())
             .collect();
-        beds.sort_by(|a, b| a.0.total_cmp(&b.0));
+        beds.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let (mut times, mut surv, mut s, mut i) = (vec![], vec![], 1.0, 0);
         while i < beds.len() {
             let (t, at_risk, mut events) = (beds[i].0, beds.len() - i, 0);
@@ -122,14 +140,45 @@ impl Sojourn {
         let n = closed.len();
         let mean = closed.iter().sum::<f64>() / n as f64;
         let d = ks_exponential(&mut closed);
-        let exceed: usize = (0..n_bootstrap)
-            .into_par_iter()
-            .map(|b| {
-                let mut st = Stream::new(seed, &[tag::BOOTSTRAP, b as u64]);
-                let mut x: Vec<f64> = (0..n).map(|_| mean * st.exponential()).collect();
-                usize::from(ks_exponential(&mut x) >= d)
-            })
-            .sum();
+        let exceed: usize = if n == 2 {
+            (0..n_bootstrap)
+                .into_par_iter()
+                .map(|b| {
+                    let mut st = Stream::new(seed, &[tag::BOOTSTRAP, b as u64]);
+                    let mut x = [mean * st.exponential(), mean * st.exponential()];
+                    usize::from(ks_exponential(&mut x) >= d)
+                })
+                .sum()
+        } else if n <= 64 {
+            (0..n_bootstrap)
+                .into_par_iter()
+                .map_init(
+                    || [0.0f64; 64],
+                    |buf, b| {
+                        let mut st = Stream::new(seed, &[tag::BOOTSTRAP, b as u64]);
+                        let x = &mut buf[..n];
+                        for slot in x.iter_mut() {
+                            *slot = mean * st.exponential();
+                        }
+                        usize::from(ks_exponential(x) >= d)
+                    },
+                )
+                .sum()
+        } else {
+            (0..n_bootstrap)
+                .into_par_iter()
+                .map_init(
+                    || vec![0.0f64; n],
+                    |x, b| {
+                        let mut st = Stream::new(seed, &[tag::BOOTSTRAP, b as u64]);
+                        for slot in x.iter_mut() {
+                            *slot = mean * st.exponential();
+                        }
+                        usize::from(ks_exponential(x) >= d)
+                    },
+                )
+                .sum()
+        };
         Ok(TestResult {
             name: "exponential".into(),
             method: "ks".into(),
@@ -139,5 +188,48 @@ impl Sojourn {
             expected: None,
             small_expected: 0.0,
         })
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    fn ks_ref(x: &[f64]) -> f64 {
+        let mut s = x.to_vec();
+        s.sort_by(f64::total_cmp);
+        let n = s.len() as f64;
+        let mean = s.iter().sum::<f64>() / n;
+        s.iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let f = 1.0 - (-v / mean).exp();
+                ((i + 1) as f64 / n - f).max(f - i as f64 / n)
+            })
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn ks_and_bootstrap_branches_match_reference() {
+        let mut st = Stream::new(77, &[]);
+        for n in [2usize, 15, 100] {
+            let data: Vec<f64> = (0..n).map(|_| 3.0 * st.exponential()).collect();
+            let mut copy = data.clone();
+            let got = ks_exponential(&mut copy);
+            let want = ks_ref(&data);
+            assert!((got - want).abs() < 1e-14, "n={n}: got {got}, want {want}");
+            let so = Sojourn {
+                n_beds: vec![n],
+                n_open: vec![0],
+                total: vec![data.iter().sum()],
+                mean_length: vec![data.iter().sum::<f64>() / n as f64],
+                thickness: vec![data],
+                open: vec![vec![false; n]],
+            };
+            let r1 = so.exponential_test(0, 99, 5).unwrap();
+            let r2 = so.exponential_test(0, 99, 5).unwrap();
+            assert_eq!(r1, r2);
+            assert!((0.0..=1.0).contains(&r1.p_value));
+        }
     }
 }
