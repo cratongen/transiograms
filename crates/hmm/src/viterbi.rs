@@ -1,3 +1,4 @@
+use transiograms_core::numerics::argmax;
 use transiograms_core::{Mat, Result};
 
 use crate::forward_backward::impossible;
@@ -46,22 +47,11 @@ pub(crate) fn viterbi_path(
             v[(t, i)] = scores[(t, i)] + tail;
         }
     }
-    let first_max = |f: &dyn Fn(usize) -> f64| {
-        let (mut b, mut arg) = (f64::NEG_INFINITY, 0);
-        for j in 0..k {
-            let x = f(j);
-            if x > b {
-                b = x;
-                arg = j;
-            }
-        }
-        arg
-    };
     let mut path = vec![0u32; tn];
-    path[0] = first_max(&|j| log_start[j] + v[(0, j)]) as u32;
+    path[0] = argmax((0..k).map(|j| log_start[j] + v[(0, j)])) as u32;
     for t in 1..tn {
         let i = path[t - 1] as usize;
-        path[t] = first_max(&|j| log_a[(i, j)] + v[(t, j)]) as u32;
+        path[t] = argmax((0..k).map(|j| log_a[(i, j)] + v[(t, j)])) as u32;
     }
     Ok((path, best))
 }
@@ -84,15 +74,7 @@ impl Hmm {
             Decoder::Map => {
                 let g = self.posterior(seq, clamp, Implementation::Log)?.gamma;
                 Ok((0..g.nrows())
-                    .map(|t| {
-                        let mut arg = 0;
-                        for j in 1..g.ncols() {
-                            if g[(t, j)] > g[(t, arg)] {
-                                arg = j;
-                            }
-                        }
-                        arg as u32
-                    })
+                    .map(|t| argmax(g.row(t).iter().copied()) as u32)
                     .collect())
             }
             Decoder::PosteriorViterbi => {

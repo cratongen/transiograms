@@ -12,4 +12,4 @@ pub use experimental::{Experimental, PairFilter, PairSpec, downhole, experimenta
 pub use model1d::{Entry, Model1D, Structure};
 pub use model3d::TransitionModel;
 pub use quality::{FitQuality, fit_quality};
-pub use table::Table;
+pub use table::{Table, TableSearch, octant};

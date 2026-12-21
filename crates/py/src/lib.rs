@@ -1,6 +1,8 @@
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 
+#[macro_use]
+mod macros;
 mod args;
 mod core;
 mod protocol;

@@ -14,6 +14,7 @@ def _pyplot():
 
 
 _PALETTE = ["#e69f00", "#56b4e9", "#009e73", "#f0e442", "#0072b2", "#d55e00", "#cc79a7", "#999999"]
+_SLICE_AXES = {"z": (0, 0, 1, ("x", "y")), "y": (1, 0, 2, ("x", "z")), "x": (2, 1, 2, ("y", "z"))}
 
 
 def _names_colors(categories, k, *, exact=False):
@@ -34,11 +35,7 @@ def _names_colors(categories, k, *, exact=False):
 
 
 def _axes(ax=None):
-    plt = _pyplot()
-    if ax is None:
-        fig, ax = plt.subplots()
-        return fig, ax
-    return ax.figure, ax
+    return _pyplot().subplots() if ax is None else (ax.figure, ax)
 
 
 # >>> chain
@@ -80,25 +77,13 @@ def transition_matrix(matrix, *, categories=None, annotate=True, ax=None, **kwar
     m = np.asarray(getattr(matrix, "transition_matrix", matrix), dtype=float)
     fig, ax = _axes(ax)
     names, _ = _names_colors(categories, len(m), exact=True)
-    kwargs.setdefault("cmap", "Greys")
-    kwargs.setdefault("vmin", 0.0)
-    kwargs.setdefault("vmax", 1.0)
-    image = ax.imshow(m, **kwargs)
+    image = ax.imshow(m, **{"cmap": "Greys", "vmin": 0.0, "vmax": 1.0, **kwargs})
     ax.set_xticks(range(len(m)), names)
     ax.set_yticks(range(len(m)), names)
-    ax.set_xlabel("to")
-    ax.set_ylabel("from")
+    ax.set(xlabel="to", ylabel="from")
     if annotate:
-        for i in range(len(m)):
-            for j in range(len(m)):
-                ax.text(
-                    j,
-                    i,
-                    f"{m[i, j]:.2f}",
-                    ha="center",
-                    va="center",
-                    color="white" if m[i, j] > 0.6 else "black",
-                )
+        for (i, j), v in np.ndenumerate(m):
+            ax.text(j, i, f"{v:.2f}", ha="center", va="center", color="white" if v > 0.6 else "black")
     fig.colorbar(image, ax=ax, shrink=0.8)
     return fig, ax
 
@@ -143,8 +128,7 @@ def sojourn(sojourn, code, *, exponential=True, ax=None, **kwargs):
     if exponential and np.isfinite(sojourn.mean_length[code]):
         h = np.linspace(0.0, max(t.max() if t.size else 1.0, 1e-9), 200)
         ax.plot(h, np.exp(-h / sojourn.mean_length[code]), ls="--", label="exponential")
-    ax.set_xlabel("thickness")
-    ax.set_ylabel("P(thickness > t)")
+    ax.set(xlabel="thickness", ylabel="P(thickness > t)")
     ax.legend()
     return fig, ax
 
@@ -214,19 +198,15 @@ def strip_log(codes, *, depth=None, from_=None, to=None, posterior=None, categor
         first.barh(
             top[at], 1.0, height=(bottom - top)[at], align="edge", color=colors[c], label=names[c], **kwargs
         )
-    first.set_xticks([])
-    first.set_ylim(bottom.max(), top.min())
-    first.set_ylabel("depth")
+    first.set(xticks=[], ylim=(bottom.max(), top.min()), ylabel="depth")
     first.legend(loc="upper left", bbox_to_anchor=(0, -0.02), fontsize="small", frameon=False)
     if posterior is not None:
         p = np.asarray(posterior, float)
-        mid = (top + bottom) / 2
-        left = np.zeros(len(p))
+        mid, left = (top + bottom) / 2, np.zeros(len(p))
         for c in range(p.shape[1]):
             axes[1].fill_betweenx(mid, left, left + p[:, c], color=colors[c], step="mid", lw=0)
             left = left + p[:, c]
-        axes[1].set_xlim(0, 1)
-        axes[1].set_xlabel("posterior")
+        axes[1].set(xlim=(0, 1), xlabel="posterior")
         return fig, axes
     return fig, first
 
@@ -275,9 +255,7 @@ def selection(table, *, criteria=("aic", "bic", "icl"), ax=None, **kwargs):
         (line,) = ax.plot(k, v, marker="o", label=name.upper(), **kwargs)
         best = int(np.nanargmin(v))
         ax.plot(k[best], v[best], marker="*", ms=14, color=line.get_color())
-    ax.set_xlabel("number of states")
-    ax.set_ylabel("criterion (lower is better)")
-    ax.set_xticks(k)
+    ax.set(xlabel="number of states", ylabel="criterion (lower is better)", xticks=k)
     ax.legend()
     return fig, ax
 
@@ -345,11 +323,15 @@ def transiogram(experimental=None, model=None, *, h=None, categories=None, axes=
             curves, dist = model.transition(np.outer(h, [0.0, 0.0, 1.0])), h
         else:
             curves, dist = model.transition(h), h
+    x = (
+        None
+        if experimental is None
+        else np.where(np.isnan(experimental.mean_lags), experimental.lags, experimental.mean_lags)
+    )
     for i in range(k):
         for j in range(k):
             ax = axes[i, j]
-            if experimental is not None:
-                x = np.where(np.isnan(experimental.mean_lags), experimental.lags, experimental.mean_lags)
+            if x is not None:
                 ax.plot(x, experimental.probabilities[:, i, j], "o", ms=3, color=colors[j])
             if curves is not None:
                 ax.plot(dist, curves[:, i, j], color="black", lw=1.0, **kwargs)
@@ -413,32 +395,30 @@ def grid_slice(values, grid, *, axis="z", index=0, categories=None, ax=None, **k
         grid = tg.Grid(grid)
     fig, ax = _axes(ax)
     cube = np.asarray(values).reshape(grid.shape)
-    (ox, oy, oz), (sx, sy, sz), (nx, ny, nz) = grid.origin, grid.size, grid.count
-    if axis == "z":
-        image, extent, labels = cube[index], (ox, ox + nx * sx, oy, oy + ny * sy), ("x", "y")
-    elif axis == "y":
-        image, extent, labels = cube[:, index, :], (ox, ox + nx * sx, oz, oz + nz * sz), ("x", "z")
-    elif axis == "x":
-        image, extent, labels = cube[:, :, index], (oy, oy + ny * sy, oz, oz + nz * sz), ("y", "z")
-    else:
+    if axis not in _SLICE_AXES:
         raise InvalidInput(f"axis must be 'x', 'y' or 'z', not {axis!r}")
+    dim, a, b, labels = _SLICE_AXES[axis]
+    image = np.take(cube, index, axis=dim)
+    o, s, n = grid.origin, grid.size, grid.count
+    extent = (o[a], o[a] + n[a] * s[a], o[b], o[b] + n[b] * s[b])
     integer = np.issubdtype(image.dtype, np.integer)
     if categories is not None or integer:
         from matplotlib.colors import ListedColormap
 
         k = int(max(image.max() + 1, len(categories) if categories is not None else 0, 1))
-        _names, colors = _names_colors(categories, k)
+        _, colors = _names_colors(categories, k)
         image = np.ma.masked_less(image, 0)
-        kwargs.setdefault("cmap", ListedColormap(colors[:k]))
-        kwargs.setdefault("vmin", -0.5)
-        kwargs.setdefault("vmax", k - 0.5)
-        kwargs.setdefault("interpolation", "nearest")
-    kwargs.setdefault("aspect", "auto")
-    shown = ax.imshow(image, origin="lower", extent=extent, **kwargs)
+        kwargs = {
+            "cmap": ListedColormap(colors[:k]),
+            "vmin": -0.5,
+            "vmax": k - 0.5,
+            "interpolation": "nearest",
+            **kwargs,
+        }
+    shown = ax.imshow(image, origin="lower", extent=extent, **{"aspect": "auto", **kwargs})
     if categories is None and not integer:
         fig.colorbar(shown, ax=ax, shrink=0.8)
-    ax.set_xlabel(labels[0])
-    ax.set_ylabel(labels[1])
+    ax.set(xlabel=labels[0], ylabel=labels[1])
     return fig, ax
 
 

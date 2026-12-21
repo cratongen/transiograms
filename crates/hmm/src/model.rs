@@ -1,5 +1,6 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use transiograms_core::error::check_non_negative;
 use transiograms_core::rng::tag;
 use transiograms_core::{Mat, Result, Stream, invalid, memory};
 
@@ -81,7 +82,7 @@ impl Default for Priors {
 }
 
 impl Priors {
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if !(self.start >= 1.0 && self.start.is_finite())
             || !(self.transition >= 1.0 && self.transition.is_finite())
         {
@@ -90,13 +91,7 @@ impl Priors {
                 self.start, self.transition
             ));
         }
-        if !(self.covariance >= 0.0 && self.covariance.is_finite()) {
-            return invalid(format!(
-                "covariance prior must be finite and non-negative, not {}",
-                self.covariance
-            ));
-        }
-        Ok(())
+        check_non_negative(self.covariance, "covariance prior")
     }
 }
 
@@ -201,14 +196,12 @@ impl Hmm {
     ) -> Result<()> {
         let e = &self.emissions[0];
         check_sequence(seq, clamp, n, e.dim(), self.k(), e.symbols())?;
-        let bytes = seq
-            .t
-            .checked_mul(self.k())
-            .and_then(|tk| tk.checked_mul(PASS_MATRICES * size_of::<f64>()));
-        match bytes {
-            Some(b) => memory::check(b as u64, None, &format!("sequence {n} pass")),
-            None => invalid(format!("sequence {n}: t x K overflows usize")),
-        }
+        let bytes = memory::product(&[
+            seq.t as u64,
+            self.k() as u64,
+            (PASS_MATRICES * size_of::<f64>()) as u64,
+        ]);
+        memory::check_opt(bytes, None, &format!("sequence {n} pass"))
     }
 
     /// Stream `(seed, [SAMPLE, i])` for sequence `i`.
@@ -226,8 +219,7 @@ impl Hmm {
                     s = if t == 0 {
                         stream.categorical(&self.start)
                     } else {
-                        let row: Vec<f64> = self.transition.row(s).iter().copied().collect();
-                        stream.categorical(&row)
+                        stream.categorical_row(&self.transition, s)
                     };
                     states.push(s as u32);
                     x.extend(self.emissions[s].sample(&mut stream));
@@ -240,23 +232,12 @@ impl Hmm {
     pub fn n_params(&self, params: Params) -> usize {
         let mut n = 0;
         if params.start {
-            n += self
-                .start
-                .iter()
-                .filter(|&&p| p > 0.0)
-                .count()
-                .saturating_sub(1);
+            n += simplex_dof(self.start.iter().copied());
         }
         if params.transition {
-            for i in 0..self.k() {
-                n += self
-                    .transition
-                    .row(i)
-                    .iter()
-                    .filter(|&&p| p > 0.0)
-                    .count()
-                    .saturating_sub(1);
-            }
+            n += (0..self.k())
+                .map(|i| simplex_dof(self.transition.row(i).iter().copied()))
+                .sum::<usize>();
         }
         if params.emission {
             n += self.emissions.iter().map(Emission::n_params).sum::<usize>();
@@ -267,10 +248,10 @@ impl Hmm {
     pub fn log_prior(&self, priors: &Priors, pooled_variance: &[f64]) -> f64 {
         let mut lp = 0.0;
         if priors.start != 1.0 {
-            lp += (priors.start - 1.0) * sum_ln_positive(self.start.iter());
+            lp += (priors.start - 1.0) * sum_ln_positive(self.start.iter().copied());
         }
         if priors.transition != 1.0 {
-            lp += (priors.transition - 1.0) * sum_ln_positive(self.transition.iter());
+            lp += (priors.transition - 1.0) * sum_ln_positive(self.transition.iter().copied());
         }
         for e in &self.emissions {
             lp += emission_log_prior(e, priors.covariance, pooled_variance);
@@ -279,7 +260,7 @@ impl Hmm {
     }
 }
 
-pub(crate) fn validate_emissions(emissions: &[Emission], k: usize) -> Result<()> {
+pub fn validate_emissions(emissions: &[Emission], k: usize) -> Result<()> {
     if emissions.len() != k {
         return invalid(format!(
             "give {k} emission distributions, not {}",
@@ -306,7 +287,7 @@ pub(crate) fn validate_emissions(emissions: &[Emission], k: usize) -> Result<()>
 pub fn emission_log_prior(e: &Emission, eps: f64, pooled_variance: &[f64]) -> f64 {
     match e {
         Emission::Categorical(c) if c.pseudocount > 0.0 => {
-            c.pseudocount * sum_ln_positive(c.probabilities.iter())
+            c.pseudocount * sum_ln_positive(c.probabilities.iter().copied())
         }
         Emission::Gaussian(g) if eps > 0.0 => cov_kernel(g, eps, pooled_variance),
         Emission::Mixture(m) if eps > 0.0 => m
@@ -318,8 +299,13 @@ pub fn emission_log_prior(e: &Emission, eps: f64, pooled_variance: &[f64]) -> f6
     }
 }
 
-fn sum_ln_positive<'a>(v: impl Iterator<Item = &'a f64>) -> f64 {
-    v.filter(|&&p| p > 0.0).map(|p| p.ln()).sum()
+/// Free parameters of a probability simplex: positive entries minus 1.
+pub fn simplex_dof(v: impl IntoIterator<Item = f64>) -> usize {
+    v.into_iter().filter(|&p| p > 0.0).count().saturating_sub(1)
+}
+
+pub fn sum_ln_positive(v: impl IntoIterator<Item = f64>) -> f64 {
+    v.into_iter().filter(|&p| p > 0.0).map(f64::ln).sum()
 }
 
 /// `-(1/2) ln|S| - (1/2) tr(S^-1 Psi)` with `Psi = eps diag(v)`.

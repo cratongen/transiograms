@@ -1,3 +1,4 @@
+use transiograms_core::numerics::softmax_in_place;
 use transiograms_core::{Code, Mat};
 use transiograms_transiogram::TransitionModel;
 
@@ -16,23 +17,7 @@ pub(crate) fn eq14<'a>(
                 .map(|(t, c)| t[c as usize * n + k].ln())
                 .sum::<f64>();
     }
-    normalise_log(out)
-}
-
-/// `exp(s - logsumexp(s))` in place; false when every `s_k = -inf`.
-fn normalise_log(s: &mut [f64]) -> bool {
-    let max = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if max == f64::NEG_INFINITY || max.is_nan() {
-        return false;
-    }
-    for v in s.iter_mut() {
-        *v = (*v - max).exp();
-    }
-    let total: f64 = s.iter().sum();
-    for v in s.iter_mut() {
-        *v /= total;
-    }
-    true
+    softmax_in_place(out)
 }
 
 /// Zero-likelihood policy: drop the last neighbour (lowest closeness, ties to the last found)
@@ -107,5 +92,5 @@ pub fn conditional_eq13(
                     .sum::<f64>()
         })
         .collect();
-    normalise_log(&mut s).then_some(s)
+    softmax_in_place(&mut s).then_some(s)
 }

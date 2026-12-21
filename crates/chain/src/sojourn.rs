@@ -68,24 +68,20 @@ impl Sojourn {
     /// each. An unknown code gives empty vectors.
     pub fn survival(&self, code: Code) -> (Vec<f64>, Vec<f64>) {
         let c = code as usize;
-        if c >= self.thickness.len() {
+        let Some(thick) = self.thickness.get(c) else {
             return (vec![], vec![]);
-        }
-        let mut beds: Vec<(f64, bool)> = self.thickness[c]
+        };
+        let mut beds: Vec<(f64, bool)> = thick
             .iter()
             .copied()
             .zip(self.open[c].iter().copied())
             .collect();
         beds.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let (mut times, mut surv) = (vec![], vec![]);
-        let mut s = 1.0;
-        let mut i = 0;
+        let (mut times, mut surv, mut s, mut i) = (vec![], vec![], 1.0, 0);
         while i < beds.len() {
-            let t = beds[i].0;
-            let at_risk = beds.len() - i;
-            let mut events = 0;
+            let (t, at_risk, mut events) = (beds[i].0, beds.len() - i, 0);
             while i < beds.len() && beds[i].0 == t {
-                events += !beds[i].1 as usize;
+                events += usize::from(!beds[i].1);
                 i += 1;
             }
             if events > 0 {
@@ -106,17 +102,16 @@ impl Sojourn {
         seed: u64,
     ) -> Result<TestResult> {
         let c = code as usize;
-        if c >= self.thickness.len() {
+        let Some(thick) = self.thickness.get(c) else {
             return invalid(format!(
                 "code {code} is not one of {} categories",
                 self.thickness.len()
             ));
-        }
-        let mut closed: Vec<f64> = self.thickness[c]
+        };
+        let mut closed: Vec<f64> = thick
             .iter()
             .zip(&self.open[c])
-            .filter(|(_, o)| !**o)
-            .map(|(t, _)| *t)
+            .filter_map(|(&t, &o)| (!o).then_some(t))
             .collect();
         if closed.len() < 2 {
             return invalid(format!(
@@ -127,14 +122,14 @@ impl Sojourn {
         let n = closed.len();
         let mean = closed.iter().sum::<f64>() / n as f64;
         let d = ks_exponential(&mut closed);
-        let exceed = (0..n_bootstrap)
+        let exceed: usize = (0..n_bootstrap)
             .into_par_iter()
             .map(|b| {
                 let mut st = Stream::new(seed, &[tag::BOOTSTRAP, b as u64]);
                 let mut x: Vec<f64> = (0..n).map(|_| mean * st.exponential()).collect();
-                (ks_exponential(&mut x) >= d) as usize
+                usize::from(ks_exponential(&mut x) >= d)
             })
-            .sum::<usize>();
+            .sum();
         Ok(TestResult {
             name: "exponential".into(),
             method: "ks".into(),

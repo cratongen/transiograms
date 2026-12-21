@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use transiograms_core::error::{check_non_negative, check_positive, check_unit_oc};
 use transiograms_core::numerics::{golden_section, log_add, logsumexp};
 use transiograms_core::special::ln_gamma;
 use transiograms_core::{Result, Stream, invalid};
@@ -24,7 +25,7 @@ pub struct DurationDist {
     pub pseudocount: f64,
 }
 
-fn ln_mul(a: f64, b: f64) -> f64 {
+pub(crate) fn ln_mul(a: f64, b: f64) -> f64 {
     if a == 0.0 { 0.0 } else { a * b }
 }
 
@@ -107,18 +108,21 @@ impl Duration {
     }
 
     pub fn validate(&self, m: usize) -> Result<()> {
-        let ok = match self {
-            Duration::Geometric { p } => *p > 0.0 && *p <= 1.0,
-            Duration::Poisson { rate } => *rate >= 0.0 && rate.is_finite(),
+        match self {
+            Duration::Geometric { p } => check_unit_oc(*p, "p")?,
+            Duration::Poisson { rate } => check_non_negative(*rate, "rate")?,
             Duration::NegativeBinomial { r, p } => {
-                *r > 0.0 && r.is_finite() && *p > 0.0 && *p <= 1.0
+                check_positive(*r, "r")?;
+                check_unit_oc(*p, "p")?;
             }
             Duration::Empirical { pmf } => {
-                !pmf.is_empty() && pmf.iter().all(|v| *v >= 0.0 && v.is_finite())
+                if pmf.is_empty() {
+                    return invalid("empirical duration pmf must not be empty");
+                }
+                for &v in pmf {
+                    check_non_negative(v, "pmf")?;
+                }
             }
-        };
-        if !ok {
-            return invalid(format!("invalid duration law {self:?}"));
         }
         if m == 0 {
             return invalid("max_duration must be at least 1");
@@ -170,12 +174,10 @@ impl Duration {
 
     /// Weighted MLE from `counts[u - 1]`.
     pub fn fit(&self, counts: &[f64], pseudocount: f64) -> Result<Duration> {
-        if counts.iter().any(|c| !c.is_finite() || *c < 0.0) {
-            return invalid("duration counts must be finite and non-negative");
+        for &c in counts {
+            check_non_negative(c, "duration count")?;
         }
-        if !(pseudocount >= 0.0 && pseudocount.is_finite()) {
-            return invalid("duration pseudocount must be finite and non-negative");
-        }
+        check_non_negative(pseudocount, "duration pseudocount")?;
         let total: f64 = counts.iter().sum();
         let first: f64 = counts
             .iter()
@@ -256,8 +258,7 @@ impl Duration {
 
     /// Inverse CDF draw on `1..=m`.
     pub(crate) fn draw(log_pmf: &[f64], stream: &mut Stream) -> usize {
-        let w: Vec<f64> = log_pmf.iter().map(|l| l.exp()).collect();
-        stream.categorical(&w) + 1
+        stream.categorical_iter(log_pmf.iter().copied().map(f64::exp)) + 1
     }
 }
 

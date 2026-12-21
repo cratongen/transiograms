@@ -167,24 +167,18 @@ def layered_drillholes(seed=0):
     grid = tg.Grid((0.0, 0.0, 0.0), (10.0, 10.0, 1.0), (32, 32, 30))
     field = tg.mcrf_simulate(model, grid, np.empty((0, 3)), np.empty(0), seed=seed).realizations[0]
     cube = field.reshape(grid.shape)
-    columns = [(i, j) for j in range(3, 32, 6) for i in range(3, 32, 6)]
+    ii, jj = np.meshgrid(range(3, 32, 6), range(3, 32, 6))
+    cols_i, cols_j = ii.ravel(), jj.ravel()
     nz = grid.count[2]
-    x, y, z, hole, code = [], [], [], [], []
-    for h, (i, j) in enumerate(columns):
-        x.append(np.full(nz, 5.0 + 10.0 * i))
-        y.append(np.full(nz, 5.0 + 10.0 * j))
-        z.append(0.5 + np.arange(nz)[::-1])
-        hole.append(np.full(nz, f"H{h + 1:02d}"))
-        code.append(cube[::-1, j, i])
-    z = np.concatenate(z)
+    z = np.tile(0.5 + np.arange(nz)[::-1], len(cols_i))
     return {
-        "X": np.concatenate(x),
-        "Y": np.concatenate(y),
+        "X": np.repeat(5.0 + 10.0 * cols_i, nz),
+        "Y": np.repeat(5.0 + 10.0 * cols_j, nz),
         "Z": z,
         "FROM": nz - z - 0.5,
         "TO": nz - z + 0.5,
-        "HOLE_ID": np.concatenate(hole),
-        "CODE": np.concatenate(code),
+        "HOLE_ID": np.repeat([f"H{h + 1:02d}" for h in range(len(cols_i))], nz),
+        "CODE": cube[::-1, cols_j, cols_i].T.ravel(),
         "field": field,
         "model": model.to_json(),
         "grid": grid.to_json(),

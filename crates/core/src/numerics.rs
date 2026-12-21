@@ -20,6 +20,40 @@ pub fn log_add(a: f64, b: f64) -> f64 {
     hi + (lo - hi).exp().ln_1p()
 }
 
+/// Index of the first maximum in a non-empty iterator of floats (ties to lowest index).
+pub fn argmax(xs: impl IntoIterator<Item = f64>) -> usize {
+    let mut best = 0usize;
+    let mut best_val = f64::NEG_INFINITY;
+    for (i, v) in xs.into_iter().enumerate() {
+        if i == 0 || v > best_val {
+            best = i;
+            best_val = v;
+        }
+    }
+    best
+}
+
+/// Converts log-weights in place into a normalised probability vector.
+/// Returns `false` if no finite positive mass exists.
+pub fn softmax_in_place(log_w: &mut [f64]) -> bool {
+    let m = log_w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !m.is_finite() {
+        return false;
+    }
+    let mut sum = 0.0;
+    for w in log_w.iter_mut() {
+        *w = (*w - m).exp();
+        sum += *w;
+    }
+    if !(sum > 0.0 && sum.is_finite()) {
+        return false;
+    }
+    for w in log_w.iter_mut() {
+        *w /= sum;
+    }
+    true
+}
+
 /// Strongly connected components (Tarjan, iterative) of the graph with an edge i -> j for every
 /// positive off-diagonal entry, each sorted ascending, in order of their smallest member.
 pub fn components(a: &Mat) -> Vec<Vec<usize>> {
@@ -310,15 +344,13 @@ pub fn quasi_independence(rows: &[f64], cols: &[f64], tol: f64, max_iter: usize)
         for i in 0..m {
             let s: f64 = e.row(i).sum();
             if s > 0.0 {
-                let f = rows[i] / s;
-                e.row_mut(i).iter_mut().for_each(|v| *v *= f);
+                e.row_mut(i).scale_mut(rows[i] / s);
             }
         }
         for j in 0..m {
             let s: f64 = e.column(j).sum();
             if s > 0.0 {
-                let f = cols[j] / s;
-                e.column_mut(j).iter_mut().for_each(|v| *v *= f);
+                e.column_mut(j).scale_mut(cols[j] / s);
             }
         }
         let row_gap = (0..m)
@@ -394,68 +426,55 @@ pub fn nelder_mead(
         evals.set(evals.get() + 1);
         f(x)
     };
-    let mut simplex: Vec<Vec<f64>> = vec![x0.to_vec()];
+    let mut simplex: Vec<(Vec<f64>, f64)> = Vec::with_capacity(n + 1);
+    simplex.push((x0.to_vec(), eval(x0)));
     for i in 0..n {
         let mut v = x0.to_vec();
         v[i] += step;
-        simplex.push(v);
+        let fv = eval(&v);
+        simplex.push((v, fv));
     }
-    let mut values: Vec<f64> = simplex.iter().map(|x| eval(x)).collect();
     loop {
-        let mut order: Vec<usize> = (0..=n).collect();
-        order.sort_by(|&i, &j| values[i].total_cmp(&values[j]).then(i.cmp(&j)));
-        simplex = order.iter().map(|&i| simplex[i].clone()).collect();
-        values = order.iter().map(|&i| values[i]).collect();
-        let (best, worst) = (values[0], values[n]);
+        simplex.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let (best, worst) = (simplex[0].1, simplex[n].1);
         if n == 0 || worst - best <= tol * (best.abs() + 1e-12) {
-            return (simplex[0].clone(), best, true);
+            return (simplex[0].0.clone(), best, true);
         }
         if evals.get() >= max_eval {
-            return (simplex[0].clone(), best, false);
+            return (simplex[0].0.clone(), best, false);
         }
         let centroid: Vec<f64> = (0..n)
-            .map(|d| simplex[..n].iter().map(|v| v[d]).sum::<f64>() / n as f64)
+            .map(|d| simplex[..n].iter().map(|(v, _)| v[d]).sum::<f64>() / n as f64)
             .collect();
         let toward = |coef: f64| -> Vec<f64> {
             (0..n)
-                .map(|d| centroid[d] + coef * (simplex[n][d] - centroid[d]))
+                .map(|d| centroid[d] + coef * (simplex[n].0[d] - centroid[d]))
                 .collect()
         };
         let reflected = toward(-1.0);
         let fr = eval(&reflected);
-        if fr < values[0] {
+        if fr < simplex[0].1 {
             let expanded = toward(-2.0);
             let fe = eval(&expanded);
-            if fe < fr {
-                simplex[n] = expanded;
-                values[n] = fe;
+            simplex[n] = if fe < fr {
+                (expanded, fe)
             } else {
-                simplex[n] = reflected;
-                values[n] = fr;
-            }
-        } else if fr < values[n - 1] {
-            simplex[n] = reflected;
-            values[n] = fr;
-        } else {
-            let (contracted, fc) = if fr < values[n] {
-                let c = toward(-0.5);
-                let v = eval(&c);
-                (c, v)
-            } else {
-                let c = toward(0.5);
-                let v = eval(&c);
-                (c, v)
+                (reflected, fr)
             };
-            if fc < values[n].min(fr) {
-                simplex[n] = contracted;
-                values[n] = fc;
+        } else if fr < simplex[n - 1].1 {
+            simplex[n] = (reflected, fr);
+        } else {
+            let c = toward(if fr < simplex[n].1 { -0.5 } else { 0.5 });
+            let fc = eval(&c);
+            if fc < simplex[n].1.min(fr) {
+                simplex[n] = (c, fc);
             } else {
                 for i in 1..=n {
                     let shrunk: Vec<f64> = (0..n)
-                        .map(|d| simplex[0][d] + 0.5 * (simplex[i][d] - simplex[0][d]))
+                        .map(|d| simplex[0].0[d] + 0.5 * (simplex[i].0[d] - simplex[0].0[d]))
                         .collect();
-                    values[i] = eval(&shrunk);
-                    simplex[i] = shrunk;
+                    let fv = eval(&shrunk);
+                    simplex[i] = (shrunk, fv);
                 }
             }
         }

@@ -145,6 +145,24 @@ pub fn check(needed: u64, memory: Option<u64>, what: &str) -> Result<()> {
     }
 }
 
+/// Checked product of `u64` factors, returning `None` on overflow.
+pub fn product(factors: &[u64]) -> Option<u64> {
+    factors.iter().try_fold(1u64, |acc, &x| acc.checked_mul(x))
+}
+
+/// Checked sum of `u64` terms, returning `None` on overflow.
+pub fn sum(terms: &[u64]) -> Option<u64> {
+    terms.iter().try_fold(0u64, |acc, &x| acc.checked_add(x))
+}
+
+/// Checks an optional byte count against `memory`, mapping overflow (`None`) to `InvalidInput`.
+pub fn check_opt(needed: Option<u64>, memory: Option<u64>, what: &str) -> Result<()> {
+    match needed {
+        Some(bytes) => check(bytes, memory, what),
+        None => invalid(format!("{what} exceeds the memory budget")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

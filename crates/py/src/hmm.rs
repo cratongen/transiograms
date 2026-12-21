@@ -13,21 +13,25 @@ use transiograms_hmm::{
     GaussianMixture, Hmm, Implementation, Ordering, Params, Poisson, Priors, Sequence, n_observed,
 };
 
-use crate::args::{RowMap, column, direction, floats, mat, mat2, matrix, sequences, to_rust, vec1};
+use crate::args::{
+    RowMap, column, direction, flat_list, floats, is_scalar, mat, mat2, matrix, opt_floats,
+    opt_map, opt_mat, parse_enum, scalar_or_floats, sequences, to_rust, vec1, vec1_i64,
+};
 use crate::core::{json, unjson};
 use crate::{convergence, invalid};
 
 // ---------------------------------------------------------------- distributions
 
-pub(crate) fn covariance_type(s: &str) -> PyResult<CovarianceType> {
-    match s {
-        "full" => Ok(CovarianceType::Full),
-        "diag" => Ok(CovarianceType::Diag),
-        "spherical" => Ok(CovarianceType::Spherical),
-        _ => Err(invalid(format!(
-            "covariance_type must be \"full\", \"diag\" or \"spherical\", not {s:?}"
-        ))),
-    }
+fn covariance_type(s: &str) -> PyResult<CovarianceType> {
+    parse_enum(
+        s,
+        "covariance_type",
+        &[
+            ("full", CovarianceType::Full),
+            ("diag", CovarianceType::Diag),
+            ("spherical", CovarianceType::Spherical),
+        ],
+    )
 }
 
 fn covariance_name(c: CovarianceType) -> &'static str {
@@ -40,7 +44,7 @@ fn covariance_name(c: CovarianceType) -> &'static str {
 
 /// `d x d` covariance from a scalar, a `(d,)` diagonal or a `(d, d)` matrix.
 fn covariance(obj: &Bound<PyAny>, d: usize, ct: CovarianceType) -> PyResult<Mat> {
-    if crate::args::is_scalar(obj)? {
+    if is_scalar(obj)? {
         let v = obj
             .extract::<f64>()
             .map_err(|_| invalid("covariance must be a number or a numeric array"))?;
@@ -147,9 +151,103 @@ fn sample<'py>(py: Python<'py>, e: &Emission, n: usize, seed: u64) -> PyResult<B
         v.extend(e.sample(&mut s));
     }
     if categorical {
-        return Ok(PyArray1::from_vec(py, v.iter().map(|&x| x as i64).collect()).into_any());
+        return Ok(vec1_i64(py, v.iter().map(|&x| x as usize)).into_any());
     }
-    Ok(PyArray1::from_vec(py, v).reshape([n, d])?.into_any())
+    Ok(vec1(py, v).reshape([n, d])?.into_any())
+}
+
+macro_rules! emission_class {
+    ($ty:ident, $inner:ty, $variant:ident, $name:literal, { $($own:tt)* }) => {
+        #[pymethods]
+        impl $ty {
+            $($own)*
+
+            /// Whether the parameters stay fixed while fitting.
+            #[getter]
+            fn frozen(&self) -> bool {
+                self.0.frozen
+            }
+
+            /// Log density or log probability of each observation.
+            ///
+            /// Parameters
+            /// ----------
+            /// x : array_like
+            ///     ``(n, d)`` rows, or ``(n,)`` when ``d = 1``; -1 or NaN marks missing values.
+            ///
+            /// Returns
+            /// -------
+            /// numpy.ndarray
+            ///     ``(n,)`` log values.
+            ///
+            /// Raises
+            /// ------
+            /// InvalidInput
+            ///     When ``x`` has the wrong number of channels or invalid values.
+            fn log_density<'py>(
+                &self,
+                py: Python<'py>,
+                x: &Bound<'py, PyAny>,
+            ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+                log_density(py, &Emission::$variant(self.0.clone()), x)
+            }
+
+            /// Seeded draws from this distribution.
+            ///
+            /// Parameters
+            /// ----------
+            /// n : int
+            ///     Number of draws.
+            /// seed : int
+            ///     Seed in ``0..2**64-1``; equal seeds give equal draws.
+            ///
+            /// Returns
+            /// -------
+            /// numpy.ndarray
+            ///     ``(n, d)`` draws, or int64 ``(n,)`` codes for ``Categorical``.
+            ///
+            /// Raises
+            /// ------
+            /// InvalidInput
+            ///     When ``seed`` is out of range.
+            #[pyo3(signature = (n, *, seed=0))]
+            fn sample<'py>(&self, py: Python<'py>, n: usize, seed: i128) -> PyResult<Bound<'py, PyAny>> {
+                let seed = crate::args::seed(seed)?;
+                sample(py, &Emission::$variant(self.0.clone()), n, seed)
+            }
+
+            /// JSON text of this object; ``from_json`` reads it back.
+            ///
+            /// Returns
+            /// -------
+            /// str
+            fn to_json(&self) -> PyResult<String> {
+                json(&self.0)
+            }
+
+            /// An object of this class from the text written by ``to_json``.
+            ///
+            /// Parameters
+            /// ----------
+            /// text : str
+            ///
+            /// Returns
+            /// -------
+            /// object
+            ///     Of this class.
+            ///
+            /// Raises
+            /// ------
+            /// InvalidInput
+            ///     When ``text`` is not valid JSON of this class or describes an invalid object.
+            #[staticmethod]
+            fn from_json(text: &str) -> PyResult<Self> {
+                let inner: $inner = unjson(text, $name)?;
+                checked(Emission::$variant(inner.clone()))?;
+                Ok(Self(inner))
+            }
+        }
+    };
 }
 
 /// Categorical emission over symbols ``0..m-1``.
@@ -187,8 +285,7 @@ fn sample<'py>(py: Python<'py>, e: &Emission, n: usize, seed: u64) -> PyResult<B
 #[derive(Clone, PartialEq)]
 pub struct PyCategorical(pub Categorical);
 
-#[pymethods]
-impl PyCategorical {
+emission_class!(PyCategorical, Categorical, Categorical, "Categorical", {
     #[new]
     #[pyo3(signature = (probabilities, *, pseudocount=0.0, frozen=false))]
     fn new(probabilities: &Bound<PyAny>, pseudocount: f64, frozen: bool) -> PyResult<Self> {
@@ -210,89 +307,10 @@ impl PyCategorical {
     fn pseudocount(&self) -> f64 {
         self.0.pseudocount
     }
-    /// Whether the parameters stay fixed while fitting.
-    #[getter]
-    fn frozen(&self) -> bool {
-        self.0.frozen
-    }
-    /// Log probability of each observation.
-    ///
-    /// Parameters
-    /// ----------
-    /// x : array_like
-    ///     Codes ``(n,)``; -1 or NaN for missing gives 0.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     ``(n,)`` log values.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``x`` has the wrong number of channels or invalid values.
-    fn log_density<'py>(
-        &self,
-        py: Python<'py>,
-        x: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        log_density(py, &Emission::Categorical(self.0.clone()), x)
-    }
-    /// Seeded draws from this distribution.
-    ///
-    /// Parameters
-    /// ----------
-    /// n : int
-    ///     Number of draws.
-    /// seed : int
-    ///     Seed in ``0..2**64-1``; equal seeds give equal draws.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     int64 ``(n,)`` codes.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``seed`` is out of range.
-    #[pyo3(signature = (n, *, seed=0))]
-    fn sample<'py>(&self, py: Python<'py>, n: usize, seed: i128) -> PyResult<Bound<'py, PyAny>> {
-        let seed = crate::args::seed(seed)?;
-        sample(py, &Emission::Categorical(self.0.clone()), n, seed)
-    }
-    /// JSON text of this object; ``Categorical.from_json`` reads it back.
-    ///
-    /// Returns
-    /// -------
-    /// str
-    fn to_json(&self) -> PyResult<String> {
-        json(&self.0)
-    }
-    /// Categorical from the text written by ``to_json``.
-    ///
-    /// Parameters
-    /// ----------
-    /// text : str
-    ///
-    /// Returns
-    /// -------
-    /// Categorical
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``text`` is not Categorical JSON or describes an invalid Categorical.
-    #[staticmethod]
-    fn from_json(text: &str) -> PyResult<Self> {
-        let c: Categorical = unjson(text, "Categorical")?;
-        checked(Emission::Categorical(c.clone()))?;
-        Ok(Self(c))
-    }
     fn __repr__(&self) -> String {
         format!("Categorical(probabilities={:?})", self.0.probabilities)
     }
-}
+});
 
 /// Gaussian emission.
 ///
@@ -325,8 +343,7 @@ impl PyCategorical {
 #[derive(Clone, PartialEq)]
 pub struct PyGaussian(pub Gaussian);
 
-#[pymethods]
-impl PyGaussian {
+emission_class!(PyGaussian, Gaussian, Gaussian, "Gaussian", {
     #[new]
     #[pyo3(signature = (mean, covariance, *, covariance_type="full", frozen=false))]
     fn new(
@@ -359,85 +376,6 @@ impl PyGaussian {
     fn covariance_type(&self) -> &'static str {
         covariance_name(self.0.covariance_type)
     }
-    /// Whether the parameters stay fixed while fitting.
-    #[getter]
-    fn frozen(&self) -> bool {
-        self.0.frozen
-    }
-    /// Log density of each observation.
-    ///
-    /// Parameters
-    /// ----------
-    /// x : array_like
-    ///     ``(n, d)`` rows, or ``(n,)`` when ``d = 1``; NaN channels are marginalised.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     ``(n,)`` log values.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``x`` has the wrong number of channels or invalid values.
-    fn log_density<'py>(
-        &self,
-        py: Python<'py>,
-        x: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        log_density(py, &Emission::Gaussian(self.0.clone()), x)
-    }
-    /// Seeded draws from this distribution.
-    ///
-    /// Parameters
-    /// ----------
-    /// n : int
-    ///     Number of draws.
-    /// seed : int
-    ///     Seed in ``0..2**64-1``; equal seeds give equal draws.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     ``(n, d)`` draws.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``seed`` is out of range.
-    #[pyo3(signature = (n, *, seed=0))]
-    fn sample<'py>(&self, py: Python<'py>, n: usize, seed: i128) -> PyResult<Bound<'py, PyAny>> {
-        let seed = crate::args::seed(seed)?;
-        sample(py, &Emission::Gaussian(self.0.clone()), n, seed)
-    }
-    /// JSON text of this object; ``Gaussian.from_json`` reads it back.
-    ///
-    /// Returns
-    /// -------
-    /// str
-    fn to_json(&self) -> PyResult<String> {
-        json(&self.0)
-    }
-    /// Gaussian from the text written by ``to_json``.
-    ///
-    /// Parameters
-    /// ----------
-    /// text : str
-    ///
-    /// Returns
-    /// -------
-    /// Gaussian
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``text`` is not Gaussian JSON or describes an invalid Gaussian.
-    #[staticmethod]
-    fn from_json(text: &str) -> PyResult<Self> {
-        let g: Gaussian = unjson(text, "Gaussian")?;
-        checked(Emission::Gaussian(g.clone()))?;
-        Ok(Self(g))
-    }
     fn __repr__(&self) -> String {
         format!(
             "Gaussian(mean={:?}, covariance_type={:?})",
@@ -445,7 +383,7 @@ impl PyGaussian {
             self.covariance_type()
         )
     }
-}
+});
 
 /// Poisson emission with independent channels.
 ///
@@ -474,12 +412,11 @@ impl PyGaussian {
 #[derive(Clone, PartialEq)]
 pub struct PyPoisson(pub Poisson);
 
-#[pymethods]
-impl PyPoisson {
+emission_class!(PyPoisson, Poisson, Poisson, "Poisson", {
     #[new]
     #[pyo3(signature = (rate, *, frozen=false))]
     fn new(rate: &Bound<PyAny>, frozen: bool) -> PyResult<Self> {
-        let (rate, _) = crate::args::scalar_or_floats(rate, "rate")?;
+        let (rate, _) = scalar_or_floats(rate, "rate")?;
         let p = Poisson { rate, frozen };
         checked(Emission::Poisson(p.clone()))?;
         Ok(Self(p))
@@ -489,89 +426,10 @@ impl PyPoisson {
     fn rate<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         vec1(py, self.0.rate.clone())
     }
-    /// Whether the parameters stay fixed while fitting.
-    #[getter]
-    fn frozen(&self) -> bool {
-        self.0.frozen
-    }
-    /// Log probability of each observation.
-    ///
-    /// Parameters
-    /// ----------
-    /// x : array_like
-    ///     ``(n, d)`` counts, or ``(n,)`` when ``d = 1``.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     ``(n,)`` log values.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``x`` has the wrong number of channels or invalid values.
-    fn log_density<'py>(
-        &self,
-        py: Python<'py>,
-        x: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        log_density(py, &Emission::Poisson(self.0.clone()), x)
-    }
-    /// Seeded draws from this distribution.
-    ///
-    /// Parameters
-    /// ----------
-    /// n : int
-    ///     Number of draws.
-    /// seed : int
-    ///     Seed in ``0..2**64-1``; equal seeds give equal draws.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     ``(n, d)`` counts.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``seed`` is out of range.
-    #[pyo3(signature = (n, *, seed=0))]
-    fn sample<'py>(&self, py: Python<'py>, n: usize, seed: i128) -> PyResult<Bound<'py, PyAny>> {
-        let seed = crate::args::seed(seed)?;
-        sample(py, &Emission::Poisson(self.0.clone()), n, seed)
-    }
-    /// JSON text of this object; ``Poisson.from_json`` reads it back.
-    ///
-    /// Returns
-    /// -------
-    /// str
-    fn to_json(&self) -> PyResult<String> {
-        json(&self.0)
-    }
-    /// Poisson from the text written by ``to_json``.
-    ///
-    /// Parameters
-    /// ----------
-    /// text : str
-    ///
-    /// Returns
-    /// -------
-    /// Poisson
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``text`` is not Poisson JSON or describes an invalid Poisson.
-    #[staticmethod]
-    fn from_json(text: &str) -> PyResult<Self> {
-        let p: Poisson = unjson(text, "Poisson")?;
-        checked(Emission::Poisson(p.clone()))?;
-        Ok(Self(p))
-    }
     fn __repr__(&self) -> String {
         format!("Poisson(rate={:?})", self.0.rate)
     }
-}
+});
 
 /// Mixture of Gaussians sharing one covariance type.
 ///
@@ -612,180 +470,111 @@ impl PyPoisson {
 #[derive(Clone, PartialEq)]
 pub struct PyGaussianMixture(pub GaussianMixture);
 
-#[pymethods]
-impl PyGaussianMixture {
-    #[new]
-    #[pyo3(signature = (weights, means, covariances, *, covariance_type="full", frozen=false))]
-    fn new(
-        weights: &Bound<PyAny>,
-        means: &Bound<PyAny>,
-        covariances: &Bound<PyAny>,
-        covariance_type: &str,
-        frozen: bool,
-    ) -> PyResult<Self> {
-        let ct = self::covariance_type(covariance_type)?;
-        let weights = floats(weights, "weights")?;
-        let (m, d, mu) = matrix(means, "means")?;
-        let np = means.py().import("numpy")?;
-        let covs = np.call_method1("asarray", (covariances, "float64"))?;
-        let n_cov: usize = covs.len()?;
-        if n_cov != m {
-            return Err(invalid(format!(
-                "give {m} covariances, one per mean, not {n_cov}"
-            )));
+emission_class!(
+    PyGaussianMixture,
+    GaussianMixture,
+    Mixture,
+    "GaussianMixture",
+    {
+        #[new]
+        #[pyo3(signature = (weights, means, covariances, *, covariance_type="full", frozen=false))]
+        fn new(
+            weights: &Bound<PyAny>,
+            means: &Bound<PyAny>,
+            covariances: &Bound<PyAny>,
+            covariance_type: &str,
+            frozen: bool,
+        ) -> PyResult<Self> {
+            let ct = self::covariance_type(covariance_type)?;
+            let weights = floats(weights, "weights")?;
+            let (m, d, mu) = matrix(means, "means")?;
+            let covs = means
+                .py()
+                .import("numpy")?
+                .call_method1("asarray", (covariances, "float64"))?;
+            let n_cov: usize = covs.len()?;
+            if n_cov != m {
+                return Err(invalid(format!(
+                    "give {m} covariances, one per mean, not {n_cov}"
+                )));
+            }
+            let components = (0..m)
+                .map(|i| {
+                    gaussian(
+                        mu[i * d..(i + 1) * d].to_vec(),
+                        &covs.get_item(i)?,
+                        ct,
+                        false,
+                    )
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            let g = GaussianMixture {
+                weights,
+                components,
+                frozen,
+            };
+            checked(Emission::Mixture(g.clone()))?;
+            Ok(Self(g))
         }
-        let components = (0..m)
-            .map(|i| {
-                gaussian(
-                    mu[i * d..(i + 1) * d].to_vec(),
-                    &covs.get_item(i)?,
-                    ct,
-                    false,
-                )
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        let g = GaussianMixture {
-            weights,
-            components,
-            frozen,
-        };
-        checked(Emission::Mixture(g.clone()))?;
-        Ok(Self(g))
-    }
-    /// ``(m,)`` component weights.
-    #[getter]
-    fn weights<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        vec1(py, self.0.weights.clone())
-    }
-    /// ``(m, d)``.
-    #[getter]
-    fn means<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
-        let c = &self.0.components;
-        let d = c.first().map_or(0, |g| g.mean.len());
-        mat2(py, &Mat::from_fn(c.len(), d, |i, j| c[i].mean[j]))
-    }
-    /// One covariance per component, in the constructed form.
-    #[getter]
-    fn covariances<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let items: Vec<Bound<PyAny>> = self
-            .0
-            .components
-            .iter()
-            .map(|g| covariance_py(py, g))
-            .collect();
-        py.import("numpy")?.call_method1("array", (items,))
-    }
-    /// "full", "diag" or "spherical".
-    #[getter]
-    fn covariance_type(&self) -> &'static str {
-        covariance_name(
-            self.0
+        /// ``(m,)`` component weights.
+        #[getter]
+        fn weights<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+            vec1(py, self.0.weights.clone())
+        }
+        /// ``(m, d)``.
+        #[getter]
+        fn means<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+            let c = &self.0.components;
+            let d = c.first().map_or(0, |g| g.mean.len());
+            mat2(py, &Mat::from_fn(c.len(), d, |i, j| c[i].mean[j]))
+        }
+        /// One covariance per component, in the constructed form.
+        #[getter]
+        fn covariances<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+            let items: Vec<Bound<PyAny>> = self
+                .0
                 .components
-                .first()
-                .map_or(CovarianceType::Full, |g| g.covariance_type),
-        )
+                .iter()
+                .map(|g| covariance_py(py, g))
+                .collect();
+            py.import("numpy")?.call_method1("array", (items,))
+        }
+        /// "full", "diag" or "spherical".
+        #[getter]
+        fn covariance_type(&self) -> &'static str {
+            covariance_name(
+                self.0
+                    .components
+                    .first()
+                    .map_or(CovarianceType::Full, |g| g.covariance_type),
+            )
+        }
+        fn __repr__(&self) -> String {
+            format!("GaussianMixture(n_components={})", self.0.components.len())
+        }
     }
-    /// Whether the parameters stay fixed while fitting.
-    #[getter]
-    fn frozen(&self) -> bool {
-        self.0.frozen
-    }
-    /// Log mixture density of each row of ``x``.
-    ///
-    /// Parameters
-    /// ----------
-    /// x : array_like
-    ///     ``(n, d)`` observations, or ``(n,)`` when ``d = 1``. NaN channels are marginalised
-    ///     in every component.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     ``(n,)`` values of ``log sum_k w_k N(x; mu_k, Sigma_k)``.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``x`` has the wrong number of channels.
-    fn log_density<'py>(
-        &self,
-        py: Python<'py>,
-        x: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        log_density(py, &Emission::Mixture(self.0.clone()), x)
-    }
-    /// Seeded draws from this distribution.
-    ///
-    /// Parameters
-    /// ----------
-    /// n : int
-    ///     Number of draws.
-    /// seed : int
-    ///     Seed in ``0..2**64-1``; equal seeds give equal draws.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     ``(n, d)`` draws.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``seed`` is out of range.
-    #[pyo3(signature = (n, *, seed=0))]
-    fn sample<'py>(&self, py: Python<'py>, n: usize, seed: i128) -> PyResult<Bound<'py, PyAny>> {
-        let seed = crate::args::seed(seed)?;
-        sample(py, &Emission::Mixture(self.0.clone()), n, seed)
-    }
-    /// JSON text of this object; ``GaussianMixture.from_json`` reads it back.
-    ///
-    /// Returns
-    /// -------
-    /// str
-    fn to_json(&self) -> PyResult<String> {
-        json(&self.0)
-    }
-    /// GaussianMixture from the text written by ``to_json``.
-    ///
-    /// Parameters
-    /// ----------
-    /// text : str
-    ///
-    /// Returns
-    /// -------
-    /// GaussianMixture
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``text`` is not GaussianMixture JSON or describes an invalid GaussianMixture.
-    #[staticmethod]
-    fn from_json(text: &str) -> PyResult<Self> {
-        let g: GaussianMixture = unjson(text, "GaussianMixture")?;
-        checked(Emission::Mixture(g.clone()))?;
-        Ok(Self(g))
-    }
-    fn __repr__(&self) -> String {
-        format!("GaussianMixture(n_components={})", self.0.components.len())
-    }
-}
+);
 
 pub(crate) fn emission_of(obj: &Bound<PyAny>) -> PyResult<Emission> {
-    if let Ok(c) = obj.cast::<PyCategorical>() {
-        return Ok(Emission::Categorical(c.get().0.clone()));
-    }
-    if let Ok(g) = obj.cast::<PyGaussian>() {
-        return Ok(Emission::Gaussian(g.get().0.clone()));
-    }
-    if let Ok(p) = obj.cast::<PyPoisson>() {
-        return Ok(Emission::Poisson(p.get().0.clone()));
-    }
-    if let Ok(m) = obj.cast::<PyGaussianMixture>() {
-        return Ok(Emission::Mixture(m.get().0.clone()));
-    }
-    Err(invalid(
-        "distributions must be Categorical, Gaussian, Poisson or GaussianMixture objects",
-    ))
+    obj.cast::<PyCategorical>()
+        .map(|c| Emission::Categorical(c.get().0.clone()))
+        .or_else(|_| {
+            obj.cast::<PyGaussian>()
+                .map(|g| Emission::Gaussian(g.get().0.clone()))
+        })
+        .or_else(|_| {
+            obj.cast::<PyPoisson>()
+                .map(|p| Emission::Poisson(p.get().0.clone()))
+        })
+        .or_else(|_| {
+            obj.cast::<PyGaussianMixture>()
+                .map(|m| Emission::Mixture(m.get().0.clone()))
+        })
+        .map_err(|_| {
+            invalid(
+                "distributions must be Categorical, Gaussian, Poisson or GaussianMixture objects",
+            )
+        })
 }
 
 pub(crate) fn emission_py(py: Python, e: &Emission) -> PyResult<Py<PyAny>> {
@@ -805,18 +594,25 @@ pub(crate) fn distributions(obj: &Bound<PyAny>) -> PyResult<(usize, Option<Vec<E
         }
         return Ok((k, None));
     }
-    let items: Vec<Bound<PyAny>> = obj
+    let e: Vec<Emission> = obj
         .try_iter()
         .map_err(|_| invalid("distributions must be an int or a sequence of distributions"))?
+        .map(|item| emission_of(&item?))
         .collect::<PyResult<_>>()?;
-    if items.is_empty() {
+    if e.is_empty() {
         return Err(invalid("give at least one distribution"));
     }
-    let e = items
-        .iter()
-        .map(emission_of)
-        .collect::<PyResult<Vec<_>>>()?;
     Ok((e.len(), Some(e)))
+}
+
+pub(crate) fn extract_start_transition(
+    start: Option<&Bound<PyAny>>,
+    transition: Option<&Bound<PyAny>>,
+) -> PyResult<(Option<Vec<f64>>, Option<Mat>)> {
+    Ok((
+        opt_floats(start, "start")?,
+        opt_mat(transition, "transition")?,
+    ))
 }
 
 // ---------------------------------------------------------------- shared sequence plumbing
@@ -844,6 +640,64 @@ pub(crate) struct Common {
 }
 
 impl Common {
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        n_states: usize,
+        emissions: Option<&[Emission]>,
+        emission: &str,
+        covariance_type: &str,
+        n_symbols: Option<usize>,
+        n_mix: usize,
+        max_iter: usize,
+        tol: f64,
+        n_init: usize,
+        seed: i128,
+        params: &str,
+        init_params: Option<String>,
+        start_prior: f64,
+        transition_prior: f64,
+        covariance_prior: f64,
+        pseudocount: f64,
+        direction: &str,
+        ordering: &str,
+    ) -> PyResult<Self> {
+        let seed = crate::args::seed(seed)?;
+        let emission = match emissions {
+            Some(e) => match e[0] {
+                Emission::Categorical(_) => "categorical".to_string(),
+                Emission::Gaussian(_) => "gaussian".to_string(),
+                Emission::Poisson(_) => "poisson".to_string(),
+                Emission::Mixture(_) => "mixture".to_string(),
+            },
+            None => emission_name(emission)?,
+        };
+        let common = Self {
+            n_states,
+            emission,
+            covariance_type: self::covariance_type(covariance_type)?,
+            n_symbols,
+            n_mix,
+            max_iter,
+            tol,
+            n_init,
+            seed,
+            params: params.to_string(),
+            init_params,
+            start_prior,
+            transition_prior,
+            covariance_prior,
+            pseudocount,
+            direction: self::direction(direction)?,
+            ordering: ordering.to_string(),
+        };
+        common.ordering()?;
+        Params::parse(params).map_err(to_rust)?;
+        if let Some(p) = &common.init_params {
+            Params::parse(p).map_err(to_rust)?;
+        }
+        Ok(common)
+    }
+
     pub fn categorical(&self) -> bool {
         self.emission == "categorical"
     }
@@ -857,14 +711,15 @@ impl Common {
     }
 
     pub fn ordering(&self) -> PyResult<Ordering> {
-        match self.ordering.as_str() {
-            "none" => Ok(Ordering::None),
-            "mean" => Ok(Ordering::Mean),
-            "occupancy" => Ok(Ordering::Occupancy),
-            o => Err(invalid(format!(
-                "ordering must be \"none\", \"mean\" or \"occupancy\", not {o:?}"
-            ))),
-        }
+        parse_enum(
+            &self.ordering,
+            "ordering",
+            &[
+                ("none", Ordering::None),
+                ("mean", Ordering::Mean),
+                ("occupancy", Ordering::Occupancy),
+            ],
+        )
     }
 
     /// `init_params`, or every letter of `all` minus those of the parts given explicitly.
@@ -930,15 +785,46 @@ impl Common {
             ordering: self.ordering()?,
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_input<'py>(
+        &self,
+        emissions: Option<&[Emission]>,
+        sequences: &Bound<'py, PyAny>,
+        holes: Option<&Bound<'py, PyAny>>,
+        labels: Option<&Bound<'py, PyAny>>,
+        allowed: Option<&Bound<'py, PyAny>>,
+        data: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<(Input, Family)> {
+        let d = emissions.map(|e| e[0].dim());
+        let inp = input(
+            sequences,
+            holes,
+            labels,
+            allowed,
+            data,
+            self.direction,
+            d,
+            self.n_states,
+            self.categorical(),
+        )?;
+        let family = self.family(emissions, &inp.seqs)?;
+        Ok((inp, family))
+    }
 }
 
-pub(crate) fn emission_name(s: &str) -> PyResult<String> {
-    match s {
-        "gaussian" | "categorical" | "poisson" | "mixture" => Ok(s.to_string()),
-        _ => Err(invalid(format!(
-            "emission must be \"gaussian\", \"categorical\", \"poisson\" or \"mixture\", not {s:?}"
-        ))),
-    }
+fn emission_name(s: &str) -> PyResult<String> {
+    parse_enum(
+        s,
+        "emission",
+        &[
+            ("gaussian", "gaussian"),
+            ("categorical", "categorical"),
+            ("poisson", "poisson"),
+            ("mixture", "mixture"),
+        ],
+    )
+    .map(str::to_string)
 }
 
 /// Sequences, their row map and the clamps from `labels` and `allowed`.
@@ -999,15 +885,12 @@ pub(crate) fn input<'py>(
         None
     };
     let effective_data = proto_cols.as_ref().map(|c| c.as_any()).or(data);
-    let labels = labels
-        .filter(|o| !o.is_none())
-        .map(|o| -> PyResult<Vec<f64>> {
-            floats(
-                &per_row(&column(effective_data, o, "labels")?, listed)?,
-                "labels",
-            )
-        })
-        .transpose()?;
+    let labels = opt_map(labels, |o| {
+        floats(
+            &per_row(&column(effective_data, o, "labels")?, listed)?,
+            "labels",
+        )
+    })?;
     if let Some(l) = &labels {
         if l.len() != n {
             return Err(invalid(format!(
@@ -1024,25 +907,20 @@ pub(crate) fn input<'py>(
             )));
         }
     }
-    let allowed = allowed
-        .filter(|o| !o.is_none())
-        .map(|o| -> PyResult<Vec<bool>> {
-            let a = per_row(&column(effective_data, o, "allowed")?, listed)?;
-            let a = o
-                .py()
-                .import("numpy")?
-                .call_method1("asarray", (a, "bool"))?;
-            let shape: Vec<usize> = a.getattr("shape")?.extract()?;
-            if shape != [n, k] {
-                return Err(invalid(format!(
-                    "allowed must have shape ({n}, {k}), not {shape:?}"
-                )));
-            }
-            a.call_method1("reshape", (-1i64,))?
-                .call_method0("tolist")?
-                .extract()
-        })
-        .transpose()?;
+    let allowed = opt_map(allowed, |o| -> PyResult<Vec<bool>> {
+        let a = per_row(&column(effective_data, o, "allowed")?, listed)?;
+        let a = o
+            .py()
+            .import("numpy")?
+            .call_method1("asarray", (a, "bool"))?;
+        let shape: Vec<usize> = a.getattr("shape")?.extract()?;
+        if shape != [n, k] {
+            return Err(invalid(format!(
+                "allowed must have shape ({n}, {k}), not {shape:?}"
+            )));
+        }
+        flat_list(&a, "bool")?.extract()
+    })?;
     let clamps = (labels.is_some() || allowed.is_some()).then(|| {
         map.rows
             .iter()
@@ -1153,9 +1031,8 @@ pub(crate) fn each<T: Send>(
         .collect()
 }
 
-pub(crate) fn score_of(py: Python, e: &impl Engine, inp: &Input) -> PyResult<f64> {
-    let lls = py.detach(|| each(inp, |_, s, _| e.log_likelihood(s)))?;
-    Ok(lls.iter().sum())
+pub(crate) fn score_samples_of(py: Python, e: &impl Engine, inp: &Input) -> PyResult<Vec<f64>> {
+    py.detach(|| each(inp, |_, s, _| e.log_likelihood(s)))
 }
 
 pub(crate) fn criteria(
@@ -1271,14 +1148,11 @@ pub(crate) fn sample_of<'py>(
             s.reverse();
             x.x = x.x.chunks(d.max(1)).rev().flatten().copied().collect();
         }
-        states.push(
-            PyArray1::from_vec(py, s.into_iter().map(|v| v as i64).collect::<Vec<i64>>())
-                .into_any(),
-        );
+        states.push(vec1_i64(py, s.into_iter().map(|v| v as usize)).into_any());
         obs.push(if categorical {
-            PyArray1::from_vec(py, x.x.iter().map(|&v| v as i64).collect::<Vec<i64>>()).into_any()
+            vec1_i64(py, x.x.iter().map(|&v| v as usize)).into_any()
         } else {
-            PyArray1::from_vec(py, x.x).reshape([x.t, d])?.into_any()
+            vec1(py, x.x).reshape([x.t, d])?.into_any()
         });
     }
     PyTuple::new(
@@ -1309,6 +1183,447 @@ pub(crate) fn set_pseudocount(emissions: &mut [Emission], pseudocount: f64) {
         }
     }
 }
+
+/// Generates the shared `input` helper and the shared `#[pymethods]` block for both
+/// `HiddenMarkovModel` and `HiddenSemiMarkovModel`, including model-specific items in `$own`.
+macro_rules! sequence_model_methods {
+    (
+        $ty:ident,
+        $engine:ident,
+        $name:literal,
+        algorithms: [$($alg:literal),+],
+        predict_alg_doc: { $(#[doc = $alg_doc:literal])+ },
+        { $($own:tt)* }
+    ) => {
+        impl $ty {
+            pub(crate) fn input<'py>(
+                &self,
+                sequences: &Bound<'py, PyAny>,
+                holes: Option<&Bound<'py, PyAny>>,
+                labels: Option<&Bound<'py, PyAny>>,
+                allowed: Option<&Bound<'py, PyAny>>,
+                data: Option<&Bound<'py, PyAny>>,
+            ) -> PyResult<crate::hmm::Input> {
+                let d = self
+                    .model
+                    .as_ref()
+                    .map(|m| &m.emissions)
+                    .or(self.emissions.as_ref())
+                    .map(|e| e[0].dim());
+                crate::hmm::input(
+                    sequences,
+                    holes,
+                    labels,
+                    allowed,
+                    data,
+                    self.common.direction,
+                    d,
+                    self.common.n_states,
+                    self.common.categorical(),
+                )
+            }
+        }
+
+        #[::pyo3::pymethods]
+        impl $ty {
+            $($own)*
+
+            /// Total log-likelihood over holes (unclamped).
+            ///
+            /// Parameters
+            /// ----------
+            /// sequences, holes, data
+            ///     As in ``fit``.
+            ///
+            /// Returns
+            /// -------
+            /// float
+            ///
+            /// Raises
+            /// ------
+            /// InvalidInput
+            ///     When the model is not fitted, or the sequences do not match its emissions.
+            #[pyo3(signature = (sequences, *, holes=None, data=None))]
+            fn score(
+                &self,
+                py: Python,
+                sequences: &Bound<PyAny>,
+                holes: Option<&Bound<PyAny>>,
+                data: Option<&Bound<PyAny>>,
+            ) -> PyResult<f64> {
+                let inp = self.input(sequences, holes, None, None, data)?;
+                Ok(crate::hmm::score_samples_of(py, &$engine(self.fitted()?), &inp)?
+                    .into_iter()
+                    .sum())
+            }
+
+            /// Log-likelihood of each hole (unclamped).
+            ///
+            /// Parameters
+            /// ----------
+            /// sequences, holes, data
+            ///     As in ``fit``.
+            ///
+            /// Returns
+            /// -------
+            /// numpy.ndarray
+            ///     ``(n_holes,)``.
+            ///
+            /// Raises
+            /// ------
+            /// InvalidInput
+            ///     When the model is not fitted, or the sequences do not match its emissions.
+            #[pyo3(signature = (sequences, *, holes=None, data=None))]
+            fn score_samples<'py>(
+                &self,
+                py: Python<'py>,
+                sequences: &Bound<'py, PyAny>,
+                holes: Option<&Bound<'py, PyAny>>,
+                data: Option<&Bound<'py, PyAny>>,
+            ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+                let inp = self.input(sequences, holes, None, None, data)?;
+                let lls = crate::hmm::score_samples_of(py, &$engine(self.fitted()?), &inp)?;
+                Ok(crate::args::vec1(py, lls))
+            }
+
+            /// Most likely states per row.
+            ///
+            /// Parameters
+            /// ----------
+            /// sequences, holes, labels, allowed, data
+            ///     As in ``fit``.
+            $(#[doc = $alg_doc])+
+            ///
+            /// Returns
+            /// -------
+            /// numpy.ndarray or list of numpy.ndarray
+            ///     int64 states in input row order.
+            ///
+            /// Raises
+            /// ------
+            /// InvalidInput
+            ///     When the model is not fitted, the sequences do not match its emissions, or ``algorithm`` is unknown.
+            #[pyo3(signature = (sequences, *, holes=None, labels=None, allowed=None, data=None, algorithm="viterbi"))]
+            #[allow(clippy::too_many_arguments)]
+            fn predict<'py>(
+                &self,
+                py: Python<'py>,
+                sequences: &Bound<'py, PyAny>,
+                holes: Option<&Bound<'py, PyAny>>,
+                labels: Option<&Bound<'py, PyAny>>,
+                allowed: Option<&Bound<'py, PyAny>>,
+                data: Option<&Bound<'py, PyAny>>,
+                algorithm: &str,
+            ) -> PyResult<Bound<'py, PyAny>> {
+                crate::args::parse_enum(algorithm, "algorithm", &[$(($alg, ())),+])?;
+                let inp = self.input(sequences, holes, labels, allowed, data)?;
+                crate::hmm::predict_of(py, &$engine(self.fitted()?), &inp, algorithm)
+            }
+
+            /// Posterior state probabilities per row.
+            ///
+            /// Parameters
+            /// ----------
+            /// sequences, holes, labels, allowed, data
+            ///     As in ``fit``.
+            ///
+            /// Returns
+            /// -------
+            /// numpy.ndarray or list of numpy.ndarray
+            ///     ``(rows, K)``, rows summing to 1.
+            ///
+            /// Raises
+            /// ------
+            /// InvalidInput
+            ///     When the model is not fitted, or the sequences do not match its emissions.
+            #[pyo3(signature = (sequences, *, holes=None, labels=None, allowed=None, data=None))]
+            fn predict_proba<'py>(
+                &self,
+                py: Python<'py>,
+                sequences: &Bound<'py, PyAny>,
+                holes: Option<&Bound<'py, PyAny>>,
+                labels: Option<&Bound<'py, PyAny>>,
+                allowed: Option<&Bound<'py, PyAny>>,
+                data: Option<&Bound<'py, PyAny>>,
+            ) -> PyResult<Bound<'py, PyAny>> {
+                let inp = self.input(sequences, holes, labels, allowed, data)?;
+                crate::hmm::proba_of(py, &$engine(self.fitted()?), &inp)
+            }
+
+            /// Viterbi path per row and its log-probability per hole.
+            ///
+            /// Parameters
+            /// ----------
+            /// sequences, holes, labels, allowed, data
+            ///     As in ``fit``.
+            ///
+            /// Returns
+            /// -------
+            /// paths : numpy.ndarray or list of numpy.ndarray
+            ///     int64 states in input row order.
+            /// log_probability : numpy.ndarray
+            ///     ``(n_holes,)``.
+            ///
+            /// Raises
+            /// ------
+            /// InvalidInput
+            ///     When the model is not fitted, or the sequences do not match its emissions.
+            #[pyo3(signature = (sequences, *, holes=None, labels=None, allowed=None, data=None))]
+            fn viterbi<'py>(
+                &self,
+                py: Python<'py>,
+                sequences: &Bound<'py, PyAny>,
+                holes: Option<&Bound<'py, PyAny>>,
+                labels: Option<&Bound<'py, PyAny>>,
+                allowed: Option<&Bound<'py, PyAny>>,
+                data: Option<&Bound<'py, PyAny>>,
+            ) -> PyResult<Bound<'py, ::pyo3::types::PyTuple>> {
+                let inp = self.input(sequences, holes, labels, allowed, data)?;
+                crate::hmm::viterbi_of(py, &$engine(self.fitted()?), &inp)
+            }
+
+            /// Seeded state paths and observations, one per length, rows top-down.
+            ///
+            /// Parameters
+            /// ----------
+            /// lengths : int or sequence of int
+            ///     Rows of each sampled hole.
+            /// seed : int
+            ///     Seed in ``0..2**64-1``.
+            ///
+            /// Returns
+            /// -------
+            /// tuple of (list of numpy.ndarray, list of numpy.ndarray)
+            ///     States (int64) and observations (``(t, d)``; int64 ``(t,)`` codes when categorical).
+            ///
+            /// Raises
+            /// ------
+            /// InvalidInput
+            ///     When the model is not fitted or ``seed`` is out of range.
+            #[pyo3(signature = (lengths, *, seed=0))]
+            fn sample<'py>(
+                &self,
+                py: Python<'py>,
+                lengths: &Bound<'py, PyAny>,
+                seed: i128,
+            ) -> PyResult<Bound<'py, ::pyo3::types::PyTuple>> {
+                let seed = crate::args::seed(seed)?;
+                crate::hmm::sample_of(
+                    py,
+                    &$engine(self.fitted()?),
+                    lengths,
+                    seed,
+                    self.common.direction,
+                )
+            }
+
+            /// Seeded state paths drawn from the posterior.
+            ///
+            /// Parameters
+            /// ----------
+            /// sequences, holes, labels, allowed, data
+            ///     As in ``fit``.
+            /// n : int
+            ///     Number of paths.
+            /// seed : int
+            ///     Seed in ``0..2**64-1``.
+            ///
+            /// Returns
+            /// -------
+            /// numpy.ndarray
+            ///     int64 ``(n, rows)``.
+            ///
+            /// Raises
+            /// ------
+            /// InvalidInput
+            ///     When the model is not fitted, the sequences do not match its emissions, or ``seed`` is out of range.
+            #[pyo3(signature = (sequences, *, n=100, seed=0, holes=None, labels=None, allowed=None, data=None))]
+            #[allow(clippy::too_many_arguments)]
+            fn sample_posterior<'py>(
+                &self,
+                py: Python<'py>,
+                sequences: &Bound<'py, PyAny>,
+                n: usize,
+                seed: i128,
+                holes: Option<&Bound<'py, PyAny>>,
+                labels: Option<&Bound<'py, PyAny>>,
+                allowed: Option<&Bound<'py, PyAny>>,
+                data: Option<&Bound<'py, PyAny>>,
+            ) -> PyResult<Bound<'py, PyAny>> {
+                let seed = crate::args::seed(seed)?;
+                let inp = self.input(sequences, holes, labels, allowed, data)?;
+                crate::hmm::sample_posterior_of(py, &$engine(self.fitted()?), &inp, n, seed)
+            }
+
+            /// Akaike information criterion (lower is better).
+            ///
+            /// Parameters
+            /// ----------
+            /// sequences, holes, data
+            ///     As in ``fit``.
+            ///
+            /// Returns
+            /// -------
+            /// float
+            ///
+            /// Raises
+            /// ------
+            /// InvalidInput
+            ///     When the model is not fitted, or the sequences do not match its emissions.
+            #[pyo3(signature = (sequences, *, holes=None, data=None))]
+            fn aic(
+                &self,
+                py: Python,
+                sequences: &Bound<PyAny>,
+                holes: Option<&Bound<PyAny>>,
+                data: Option<&Bound<PyAny>>,
+            ) -> PyResult<f64> {
+                let inp = self.input(sequences, holes, None, None, data)?;
+                let (ll, p, _, _) =
+                    crate::hmm::criteria(py, &$engine(self.fitted()?), &inp, &self.common.params)?;
+                Ok(::transiograms_hsmm::aic(ll, p))
+            }
+
+            /// Bayesian information criterion (lower is better).
+            ///
+            /// Depth samples are autocorrelated, so BIC tends to favour too many states on dense logs.
+            ///
+            /// Parameters
+            /// ----------
+            /// sequences, holes, data
+            ///     As in ``fit``.
+            ///
+            /// Returns
+            /// -------
+            /// float
+            ///
+            /// Raises
+            /// ------
+            /// InvalidInput
+            ///     When the model is not fitted, or the sequences do not match its emissions.
+            #[pyo3(signature = (sequences, *, holes=None, data=None))]
+            fn bic(
+                &self,
+                py: Python,
+                sequences: &Bound<PyAny>,
+                holes: Option<&Bound<PyAny>>,
+                data: Option<&Bound<PyAny>>,
+            ) -> PyResult<f64> {
+                let inp = self.input(sequences, holes, None, None, data)?;
+                let (ll, p, n, _) =
+                    crate::hmm::criteria(py, &$engine(self.fitted()?), &inp, &self.common.params)?;
+                Ok(::transiograms_hsmm::bic(ll, p, n))
+            }
+
+            /// Integrated completed likelihood: BIC plus twice the path entropy (lower is better).
+            ///
+            /// Parameters
+            /// ----------
+            /// sequences, holes, data
+            ///     As in ``fit``.
+            ///
+            /// Returns
+            /// -------
+            /// float
+            ///
+            /// Raises
+            /// ------
+            /// InvalidInput
+            ///     When the model is not fitted, or the sequences do not match its emissions.
+            #[pyo3(signature = (sequences, *, holes=None, data=None))]
+            fn icl(
+                &self,
+                py: Python,
+                sequences: &Bound<PyAny>,
+                holes: Option<&Bound<PyAny>>,
+                data: Option<&Bound<PyAny>>,
+            ) -> PyResult<f64> {
+                let inp = self.input(sequences, holes, None, None, data)?;
+                let (ll, p, n, h) =
+                    crate::hmm::criteria(py, &$engine(self.fitted()?), &inp, &self.common.params)?;
+                Ok(::transiograms_hsmm::icl(ll, p, n, h))
+            }
+
+            /// Number of hidden states.
+            #[getter]
+            fn n_states(&self) -> usize {
+                self.common.n_states
+            }
+            /// ``(n_states,)`` initial state probabilities; InvalidInput before fitting.
+            #[getter]
+            fn start<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+                Ok(crate::args::vec1(py, self.fitted()?.start.clone()))
+            }
+            /// ``(n_states, n_states)`` row-stochastic transition matrix; InvalidInput before fitting.
+            #[getter]
+            fn transition<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, ::numpy::PyArray2<f64>>> {
+                Ok(crate::args::mat2(py, &self.fitted()?.transition))
+            }
+            /// Emission distribution of each state.
+            #[getter]
+            fn distributions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+                crate::hmm::distributions_py(py, &self.fitted()?.emissions)
+            }
+            /// Objective (log-likelihood plus log prior) after each EM iteration.
+            #[getter]
+            fn history<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+                crate::args::vec1(py, self.history.clone())
+            }
+            /// Whether the last fit met ``tol`` before ``max_iter``.
+            #[getter]
+            fn converged(&self) -> bool {
+                self.converged
+            }
+            /// EM iterations of the best start in the last fit.
+            #[getter]
+            fn n_iter(&self) -> usize {
+                self.n_iter
+            }
+
+            /// JSON text of this object; ``from_json`` reads it back.
+            ///
+            /// Returns
+            /// -------
+            /// str
+            fn to_json(&self) -> PyResult<String> {
+                crate::core::json(self)
+            }
+
+            /// An object of this class from the text written by ``to_json``.
+            ///
+            /// Parameters
+            /// ----------
+            /// text : str
+            ///
+            /// Returns
+            /// -------
+            /// object
+            ///     Of this class.
+            ///
+            /// Raises
+            /// ------
+            /// InvalidInput
+            ///     When ``text`` is not valid JSON of this class or describes an invalid model.
+            #[staticmethod]
+            fn from_json(text: &str) -> PyResult<Self> {
+                let m: Self = crate::core::unjson(text, $name)?;
+                m.validate_model()?;
+                Ok(m)
+            }
+
+            fn __repr__(&self) -> String {
+                format!(
+                    "{}(n_states={}, emission={:?}, fitted={})",
+                    $name,
+                    self.common.n_states,
+                    self.common.emission,
+                    self.model.is_some()
+                )
+            }
+        }
+    };
+}
+pub(crate) use sequence_model_methods;
 
 // ---------------------------------------------------------------- HiddenMarkovModel
 
@@ -1451,686 +1766,201 @@ impl PyHiddenMarkovModel {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn input<'py>(
-        &self,
-        sequences: &Bound<'py, PyAny>,
-        holes: Option<&Bound<'py, PyAny>>,
-        labels: Option<&Bound<'py, PyAny>>,
-        allowed: Option<&Bound<'py, PyAny>>,
-        data: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Input> {
-        let d = self
-            .model
-            .as_ref()
-            .map(|m| &m.emissions)
-            .or(self.emissions.as_ref())
-            .map(|e| e[0].dim());
-        input(
-            sequences,
-            holes,
-            labels,
-            allowed,
-            data,
-            self.common.direction,
-            d,
-            self.common.n_states,
-            self.common.categorical(),
-        )
-    }
-}
-
-#[pymethods]
-impl PyHiddenMarkovModel {
-    #[new]
-    #[pyo3(signature = (distributions, *, start=None, transition=None, emission="gaussian", covariance_type="diag", n_symbols=None, n_mix=1, max_iter=100, tol=1e-6, n_init=1, seed=0, params="ste", init_params=None, start_prior=1.0, transition_prior=1.0, covariance_prior=1e-6, pseudocount=0.0, direction="up", implementation="log", ordering="none"))]
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        distributions: &Bound<PyAny>,
-        start: Option<&Bound<PyAny>>,
-        transition: Option<&Bound<PyAny>>,
-        emission: &str,
-        covariance_type: &str,
-        n_symbols: Option<usize>,
-        n_mix: usize,
-        max_iter: usize,
-        tol: f64,
-        n_init: usize,
-        seed: i128,
-        params: &str,
-        init_params: Option<String>,
-        start_prior: f64,
-        transition_prior: f64,
-        covariance_prior: f64,
-        pseudocount: f64,
-        direction: &str,
-        implementation: &str,
-        ordering: &str,
-    ) -> PyResult<Self> {
-        let seed = crate::args::seed(seed)?;
-        let (k, emissions) = self::distributions(distributions)?;
-        if !matches!(implementation, "log" | "scaled") {
-            return Err(invalid(format!(
-                "implementation must be \"log\" or \"scaled\", not {implementation:?}"
-            )));
-        }
-        let emission = match &emissions {
-            Some(e) => match e[0] {
-                Emission::Categorical(_) => "categorical".to_string(),
-                Emission::Gaussian(_) => "gaussian".to_string(),
-                Emission::Poisson(_) => "poisson".to_string(),
-                Emission::Mixture(_) => "mixture".to_string(),
-            },
-            None => emission_name(emission)?,
-        };
-        let common = Common {
-            n_states: k,
-            emission,
-            covariance_type: self::covariance_type(covariance_type)?,
-            n_symbols,
-            n_mix,
-            max_iter,
-            tol,
-            n_init,
-            seed,
-            params: params.to_string(),
-            init_params,
-            start_prior,
-            transition_prior,
-            covariance_prior,
-            pseudocount,
-            direction: self::direction(direction)?,
-            ordering: ordering.to_string(),
-        };
-        common.ordering()?;
-        Params::parse(params).map_err(to_rust)?;
-        if let Some(p) = &common.init_params {
-            Params::parse(p).map_err(to_rust)?;
-        }
-        let start = start
-            .filter(|o| !o.is_none())
-            .map(|o| floats(o, "start"))
-            .transpose()?;
-        let transition = transition
-            .filter(|o| !o.is_none())
-            .map(|o| mat(o, "transition"))
-            .transpose()?;
-        let model = match (&start, &transition, &emissions) {
-            (Some(s), Some(t), Some(e)) => {
-                Some(Hmm::new(s.clone(), t.clone(), e.clone()).map_err(to_rust)?)
-            }
-            _ => None,
-        };
-        Ok(Self {
-            common,
-            implementation: implementation.to_string(),
-            start,
-            transition,
-            emissions,
-            model,
-            history: vec![],
-            converged: false,
-            n_iter: 0,
-        })
-    }
-
-    /// Baum-Welch (EM) fit over all holes, with seeded restarts.
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like, list of array_like or str
-    ///     One array per hole (rows top-down, ``(t,)`` or ``(t, d)``), or one array with
-    ///     ``holes``.
-    /// holes : array_like or str, optional
-    ///     Per-row hole ids when ``sequences`` is one array.
-    /// labels : array_like or str, optional
-    ///     Per-row known state, -1 where unknown (logged core intervals).
-    /// allowed : array_like, optional
-    ///     ``(rows, K)`` booleans: the states each row may take.
-    /// data : mapping, optional
-    ///     Strings above name its columns.
-    ///
-    /// Returns
-    /// -------
-    /// HiddenMarkovModel
-    ///     This model, fitted.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the sequences do not match the emissions or ``labels`` and ``allowed`` leave a
-    ///     row no state.
-    /// ConvergenceError
-    ///     When every restart degenerates.
-    #[pyo3(signature = (sequences, *, holes=None, labels=None, allowed=None, data=None))]
-    fn fit<'py>(
-        mut slf: PyRefMut<'py, Self>,
-        py: Python<'py>,
-        sequences: &Bound<'py, PyAny>,
-        holes: Option<&Bound<'py, PyAny>>,
-        labels: Option<&Bound<'py, PyAny>>,
-        allowed: Option<&Bound<'py, PyAny>>,
-        data: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<PyRefMut<'py, Self>> {
-        let d = slf.emissions.as_ref().map(|e| e[0].dim());
-        let c = slf.common.clone();
-        let inp = input(
-            sequences,
-            holes,
-            labels,
-            allowed,
-            data,
-            c.direction,
-            d,
-            c.n_states,
-            c.categorical(),
-        )?;
-        let family = c.family(slf.emissions.as_deref(), &inp.seqs)?;
-        let letters = c.init_letters(
-            "ste",
-            &[
-                ('s', slf.start.is_some()),
-                ('t', slf.transition.is_some()),
-                ('e', slf.emissions.is_some()),
-            ],
-        );
-        let mut opts = c.fit_options(&letters)?;
-        if slf.implementation == "scaled" {
-            opts.implementation = Implementation::Scaled;
-        }
-        let (start, transition, emissions) = (
-            slf.start.clone(),
-            slf.transition.clone(),
-            slf.emissions.clone(),
-        );
-        let (model, report) = py
-            .detach(|| -> VResult<_> {
-                let clamps = inp.clamps.as_deref();
-                let mut stream = Stream::new(c.seed, &[tag::INIT, 0]);
-                let mut m = Hmm::initialize(
-                    c.n_states,
-                    &family,
-                    &inp.seqs,
-                    clamps,
-                    &opts.priors,
-                    &mut stream,
-                )?;
-                match emissions {
-                    Some(e) => m.emissions = e,
-                    None => set_pseudocount(&mut m.emissions, c.pseudocount),
-                }
-                if let Some(s) = start {
-                    m.start = s;
-                }
-                if let Some(t) = transition {
-                    m.transition = t;
-                }
-                let mut m = Hmm::new(m.start, m.transition, m.emissions)?;
-                let report = m.fit(&family, &inp.seqs, clamps, &opts)?;
-                Ok((m, report))
-            })
-            .map_err(to_rust)?;
-        slf.history = report.history;
-        slf.converged = report.converged;
-        slf.n_iter = report.n_iter;
-        slf.model = Some(model);
-        Ok(slf)
-    }
-
-    /// Total log-likelihood over holes (unclamped).
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like, list of array_like or str
-    ///     One array per hole (rows top-down, ``(t,)`` or ``(t, d)``), or one array with ``holes``.
-    /// holes : array_like or str, optional
-    ///     Per-row hole ids when ``sequences`` is one array.
-    /// data : mapping, optional
-    ///     Strings above name its columns.
-    ///
-    /// Returns
-    /// -------
-    /// float
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, or the sequences do not match its emissions.
-    #[pyo3(signature = (sequences, *, holes=None, data=None))]
-    fn score(
-        &self,
-        py: Python,
-        sequences: &Bound<PyAny>,
-        holes: Option<&Bound<PyAny>>,
-        data: Option<&Bound<PyAny>>,
-    ) -> PyResult<f64> {
-        let inp = self.input(sequences, holes, None, None, data)?;
-        score_of(py, &Engined(self.fitted()?), &inp)
-    }
-
-    /// Log-likelihood of each hole (unclamped).
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like, list of array_like or str
-    ///     One array per hole (rows top-down, ``(t,)`` or ``(t, d)``), or one array with ``holes``.
-    /// holes : array_like or str, optional
-    ///     Per-row hole ids when ``sequences`` is one array.
-    /// data : mapping, optional
-    ///     Strings above name its columns.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     ``(n_holes,)``.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, or the sequences do not match its emissions.
-    #[pyo3(signature = (sequences, *, holes=None, data=None))]
-    fn score_samples<'py>(
-        &self,
-        py: Python<'py>,
-        sequences: &Bound<'py, PyAny>,
-        holes: Option<&Bound<'py, PyAny>>,
-        data: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let inp = self.input(sequences, holes, None, None, data)?;
-        let e = Engined(self.fitted()?);
-        let lls = py.detach(|| each(&inp, |_, s, _| e.log_likelihood(s)))?;
-        Ok(vec1(py, lls))
-    }
-
-    /// Most likely states per row.
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like, list of array_like or str
-    ///     One array per hole (rows top-down, ``(t,)`` or ``(t, d)``), or one array with ``holes``.
-    /// holes : array_like or str, optional
-    ///     Per-row hole ids when ``sequences`` is one array.
-    /// labels : array_like or str, optional
-    ///     Per-row known state, -1 where unknown.
-    /// allowed : array_like, optional
-    ///     ``(rows, K)`` booleans: the states each row may take.
-    /// data : mapping, optional
-    ///     Strings above name its columns.
-    /// algorithm : {"viterbi", "map", "posterior_viterbi"}
-    ///     Best joint path, per-row posterior argmax, or the best path through rows with
-    ///     non-zero posterior.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray or list of numpy.ndarray
-    ///     int64 states in input row order.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, or the sequences do not match its emissions. Also when ``algorithm`` is unknown.
-    #[pyo3(signature = (sequences, *, holes=None, labels=None, allowed=None, data=None, algorithm="viterbi"))]
-    #[allow(clippy::too_many_arguments)]
-    fn predict<'py>(
-        &self,
-        py: Python<'py>,
-        sequences: &Bound<'py, PyAny>,
-        holes: Option<&Bound<'py, PyAny>>,
-        labels: Option<&Bound<'py, PyAny>>,
-        allowed: Option<&Bound<'py, PyAny>>,
-        data: Option<&Bound<'py, PyAny>>,
-        algorithm: &str,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        if !matches!(algorithm, "viterbi" | "map" | "posterior_viterbi") {
-            return Err(invalid(format!(
-                "algorithm must be \"viterbi\", \"map\" or \"posterior_viterbi\", not {algorithm:?}"
-            )));
-        }
-        let inp = self.input(sequences, holes, labels, allowed, data)?;
-        predict_of(py, &Engined(self.fitted()?), &inp, algorithm)
-    }
-
-    /// Posterior state probabilities per row.
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like, list of array_like or str
-    ///     One array per hole (rows top-down, ``(t,)`` or ``(t, d)``), or one array with ``holes``.
-    /// holes : array_like or str, optional
-    ///     Per-row hole ids when ``sequences`` is one array.
-    /// labels : array_like or str, optional
-    ///     Per-row known state, -1 where unknown.
-    /// allowed : array_like, optional
-    ///     ``(rows, K)`` booleans: the states each row may take.
-    /// data : mapping, optional
-    ///     Strings above name its columns.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray or list of numpy.ndarray
-    ///     ``(rows, K)``, rows summing to 1.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, or the sequences do not match its emissions.
-    #[pyo3(signature = (sequences, *, holes=None, labels=None, allowed=None, data=None))]
-    fn predict_proba<'py>(
-        &self,
-        py: Python<'py>,
-        sequences: &Bound<'py, PyAny>,
-        holes: Option<&Bound<'py, PyAny>>,
-        labels: Option<&Bound<'py, PyAny>>,
-        allowed: Option<&Bound<'py, PyAny>>,
-        data: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let inp = self.input(sequences, holes, labels, allowed, data)?;
-        proba_of(py, &Engined(self.fitted()?), &inp)
-    }
-
-    /// Viterbi path per row and its log-probability per hole.
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like, list of array_like or str
-    ///     One array per hole (rows top-down, ``(t,)`` or ``(t, d)``), or one array with ``holes``.
-    /// holes : array_like or str, optional
-    ///     Per-row hole ids when ``sequences`` is one array.
-    /// labels : array_like or str, optional
-    ///     Per-row known state, -1 where unknown.
-    /// allowed : array_like, optional
-    ///     ``(rows, K)`` booleans: the states each row may take.
-    /// data : mapping, optional
-    ///     Strings above name its columns.
-    ///
-    /// Returns
-    /// -------
-    /// paths : numpy.ndarray or list of numpy.ndarray
-    ///     int64 states in input row order.
-    /// log_probability : numpy.ndarray
-    ///     ``(n_holes,)``.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, or the sequences do not match its emissions.
-    #[pyo3(signature = (sequences, *, holes=None, labels=None, allowed=None, data=None))]
-    fn viterbi<'py>(
-        &self,
-        py: Python<'py>,
-        sequences: &Bound<'py, PyAny>,
-        holes: Option<&Bound<'py, PyAny>>,
-        labels: Option<&Bound<'py, PyAny>>,
-        allowed: Option<&Bound<'py, PyAny>>,
-        data: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyTuple>> {
-        let inp = self.input(sequences, holes, labels, allowed, data)?;
-        viterbi_of(py, &Engined(self.fitted()?), &inp)
-    }
-
-    /// Seeded state paths and observations, one per length, rows top-down.
-    ///
-    /// Parameters
-    /// ----------
-    /// lengths : sequence of int
-    ///     Rows of each sampled hole.
-    /// seed : int
-    ///     Seed in ``0..2**64-1``.
-    ///
-    /// Returns
-    /// -------
-    /// tuple of (list of numpy.ndarray, list of numpy.ndarray)
-    ///     States (int64) and observations (``(t, d)``; int64 ``(t,)`` codes when categorical).
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted or ``seed`` is out of range.
-    #[pyo3(signature = (lengths, *, seed=0))]
-    fn sample<'py>(
-        &self,
-        py: Python<'py>,
-        lengths: &Bound<'py, PyAny>,
-        seed: i128,
-    ) -> PyResult<Bound<'py, PyTuple>> {
-        let seed = crate::args::seed(seed)?;
-        sample_of(
-            py,
-            &Engined(self.fitted()?),
-            lengths,
-            seed,
-            self.common.direction,
-        )
-    }
-
-    /// Seeded state paths drawn from the posterior.
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like, list of array_like or str
-    ///     One array per hole (rows top-down, ``(t,)`` or ``(t, d)``), or one array with ``holes``.
-    /// n : int
-    ///     Number of paths.
-    /// seed : int
-    ///     Seed in ``0..2**64-1``.
-    /// holes : array_like or str, optional
-    ///     Per-row hole ids when ``sequences`` is one array.
-    /// labels : array_like or str, optional
-    ///     Per-row known state, -1 where unknown.
-    /// allowed : array_like, optional
-    ///     ``(rows, K)`` booleans: the states each row may take.
-    /// data : mapping, optional
-    ///     Strings above name its columns.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     int64 ``(n, rows)``.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, or the sequences do not match its emissions. Also when ``seed`` is out of range.
-    #[pyo3(signature = (sequences, *, n=100, seed=0, holes=None, labels=None, allowed=None, data=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn sample_posterior<'py>(
-        &self,
-        py: Python<'py>,
-        sequences: &Bound<'py, PyAny>,
-        n: usize,
-        seed: i128,
-        holes: Option<&Bound<'py, PyAny>>,
-        labels: Option<&Bound<'py, PyAny>>,
-        allowed: Option<&Bound<'py, PyAny>>,
-        data: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let seed = crate::args::seed(seed)?;
-        let inp = self.input(sequences, holes, labels, allowed, data)?;
-        sample_posterior_of(py, &Engined(self.fitted()?), &inp, n, seed)
-    }
-
-    /// Akaike information criterion (lower is better).
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like, list of array_like or str
-    ///     One array per hole (rows top-down, ``(t,)`` or ``(t, d)``), or one array with ``holes``.
-    /// holes : array_like or str, optional
-    ///     Per-row hole ids when ``sequences`` is one array.
-    /// data : mapping, optional
-    ///     Strings above name its columns.
-    ///
-    /// Returns
-    /// -------
-    /// float
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, or the sequences do not match its emissions.
-    #[pyo3(signature = (sequences, *, holes=None, data=None))]
-    fn aic(
-        &self,
-        py: Python,
-        sequences: &Bound<PyAny>,
-        holes: Option<&Bound<PyAny>>,
-        data: Option<&Bound<PyAny>>,
-    ) -> PyResult<f64> {
-        let inp = self.input(sequences, holes, None, None, data)?;
-        let (ll, p, _, _) = criteria(py, &Engined(self.fitted()?), &inp, &self.common.params)?;
-        Ok(transiograms_hsmm::aic(ll, p))
-    }
-
-    /// Bayesian information criterion (lower is better).
-    ///
-    /// Depth samples are autocorrelated, so BIC tends to favour too many states on dense logs.
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like, list of array_like or str
-    ///     One array per hole (rows top-down, ``(t,)`` or ``(t, d)``), or one array with ``holes``.
-    /// holes : array_like or str, optional
-    ///     Per-row hole ids when ``sequences`` is one array.
-    /// data : mapping, optional
-    ///     Strings above name its columns.
-    ///
-    /// Returns
-    /// -------
-    /// float
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, or the sequences do not match its emissions.
-    #[pyo3(signature = (sequences, *, holes=None, data=None))]
-    fn bic(
-        &self,
-        py: Python,
-        sequences: &Bound<PyAny>,
-        holes: Option<&Bound<PyAny>>,
-        data: Option<&Bound<PyAny>>,
-    ) -> PyResult<f64> {
-        let inp = self.input(sequences, holes, None, None, data)?;
-        let (ll, p, n, _) = criteria(py, &Engined(self.fitted()?), &inp, &self.common.params)?;
-        Ok(transiograms_hsmm::bic(ll, p, n))
-    }
-
-    /// Integrated completed likelihood: BIC plus twice the path entropy (lower is better).
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like, list of array_like or str
-    ///     One array per hole (rows top-down, ``(t,)`` or ``(t, d)``), or one array with ``holes``.
-    /// holes : array_like or str, optional
-    ///     Per-row hole ids when ``sequences`` is one array.
-    /// data : mapping, optional
-    ///     Strings above name its columns.
-    ///
-    /// Returns
-    /// -------
-    /// float
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, or the sequences do not match its emissions.
-    #[pyo3(signature = (sequences, *, holes=None, data=None))]
-    fn icl(
-        &self,
-        py: Python,
-        sequences: &Bound<PyAny>,
-        holes: Option<&Bound<PyAny>>,
-        data: Option<&Bound<PyAny>>,
-    ) -> PyResult<f64> {
-        let inp = self.input(sequences, holes, None, None, data)?;
-        let (ll, p, n, h) = criteria(py, &Engined(self.fitted()?), &inp, &self.common.params)?;
-        Ok(transiograms_hsmm::icl(ll, p, n, h))
-    }
-
-    /// Number of hidden states.
-    #[getter]
-    fn n_states(&self) -> usize {
-        self.common.n_states
-    }
-    /// "up" or "down": the order in which rows are read.
-    #[getter]
-    fn direction(&self) -> &'static str {
-        match self.common.direction {
-            Direction::Up => "up",
-            Direction::Down => "down",
-        }
-    }
-    /// ``(n_states,)`` initial state probabilities; InvalidInput before fitting.
-    #[getter]
-    fn start<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        Ok(vec1(py, self.fitted()?.start.clone()))
-    }
-    /// ``(n_states, n_states)`` row-stochastic transition matrix; InvalidInput before fitting.
-    #[getter]
-    fn transition<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        Ok(mat2(py, &self.fitted()?.transition))
-    }
-    /// Emission distribution of each state.
-    #[getter]
-    fn distributions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        distributions_py(py, &self.fitted()?.emissions)
-    }
-    /// Objective (log-likelihood plus log prior) after each EM iteration.
-    #[getter]
-    fn history<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        vec1(py, self.history.clone())
-    }
-    /// Whether the last fit met ``tol`` before ``max_iter``.
-    #[getter]
-    fn converged(&self) -> bool {
-        self.converged
-    }
-    /// EM iterations of the best start in the last fit.
-    #[getter]
-    fn n_iter(&self) -> usize {
-        self.n_iter
-    }
-
-    /// JSON text of this object; ``HiddenMarkovModel.from_json`` reads it back.
-    ///
-    /// Returns
-    /// -------
-    /// str
-    fn to_json(&self) -> PyResult<String> {
-        json(self)
-    }
-    /// HiddenMarkovModel from the text written by ``to_json``.
-    ///
-    /// Parameters
-    /// ----------
-    /// text : str
-    ///
-    /// Returns
-    /// -------
-    /// HiddenMarkovModel
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``text`` is not HiddenMarkovModel JSON or describes an invalid HiddenMarkovModel.
-    #[staticmethod]
-    fn from_json(text: &str) -> PyResult<Self> {
-        let m: Self = unjson(text, "HiddenMarkovModel")?;
-        if let Some(h) = &m.model {
+    fn validate_model(&self) -> PyResult<()> {
+        if let Some(h) = &self.model {
             Hmm::new(h.start.clone(), h.transition.clone(), h.emissions.clone())
                 .map_err(to_rust)?;
         }
-        Ok(m)
-    }
-    fn __repr__(&self) -> String {
-        format!(
-            "HiddenMarkovModel(n_states={}, emission={:?}, fitted={})",
-            self.common.n_states,
-            self.common.emission,
-            self.model.is_some()
-        )
+        Ok(())
     }
 }
+
+sequence_model_methods!(
+    PyHiddenMarkovModel,
+    Engined,
+    "HiddenMarkovModel",
+    algorithms: ["viterbi", "map", "posterior_viterbi"],
+    predict_alg_doc: {
+        /// algorithm : {"viterbi", "map", "posterior_viterbi"}
+        ///     Best joint path, per-row posterior argmax, or the best path through rows with
+        ///     non-zero posterior.
+    },
+    {
+        #[new]
+        #[pyo3(signature = (distributions, *, start=None, transition=None, emission="gaussian", covariance_type="diag", n_symbols=None, n_mix=1, max_iter=100, tol=1e-6, n_init=1, seed=0, params="ste", init_params=None, start_prior=1.0, transition_prior=1.0, covariance_prior=1e-6, pseudocount=0.0, direction="up", implementation="log", ordering="none"))]
+        #[allow(clippy::too_many_arguments)]
+        fn new(
+            distributions: &Bound<PyAny>,
+            start: Option<&Bound<PyAny>>,
+            transition: Option<&Bound<PyAny>>,
+            emission: &str,
+            covariance_type: &str,
+            n_symbols: Option<usize>,
+            n_mix: usize,
+            max_iter: usize,
+            tol: f64,
+            n_init: usize,
+            seed: i128,
+            params: &str,
+            init_params: Option<String>,
+            start_prior: f64,
+            transition_prior: f64,
+            covariance_prior: f64,
+            pseudocount: f64,
+            direction: &str,
+            implementation: &str,
+            ordering: &str,
+        ) -> PyResult<Self> {
+            let (k, emissions) = self::distributions(distributions)?;
+            parse_enum(implementation, "implementation", &[("log", ()), ("scaled", ())])?;
+            let common = Common::build(
+                k,
+                emissions.as_deref(),
+                emission,
+                covariance_type,
+                n_symbols,
+                n_mix,
+                max_iter,
+                tol,
+                n_init,
+                seed,
+                params,
+                init_params,
+                start_prior,
+                transition_prior,
+                covariance_prior,
+                pseudocount,
+                direction,
+                ordering,
+            )?;
+            let (start, transition) = extract_start_transition(start, transition)?;
+            let model = match (&start, &transition, &emissions) {
+                (Some(s), Some(t), Some(e)) => {
+                    Some(Hmm::new(s.clone(), t.clone(), e.clone()).map_err(to_rust)?)
+                }
+                _ => None,
+            };
+            Ok(Self {
+                common,
+                implementation: implementation.to_string(),
+                start,
+                transition,
+                emissions,
+                model,
+                history: vec![],
+                converged: false,
+                n_iter: 0,
+            })
+        }
+
+        /// Baum-Welch (EM) fit over all holes, with seeded restarts.
+        ///
+        /// Parameters
+        /// ----------
+        /// sequences : array_like, list of array_like or str
+        ///     One array per hole (rows top-down, ``(t,)`` or ``(t, d)``), or one array with
+        ///     ``holes``.
+        /// holes : array_like or str, optional
+        ///     Per-row hole ids when ``sequences`` is one array.
+        /// labels : array_like or str, optional
+        ///     Per-row known state, -1 where unknown (logged core intervals).
+        /// allowed : array_like, optional
+        ///     ``(rows, K)`` booleans: the states each row may take.
+        /// data : mapping, optional
+        ///     Strings above name its columns.
+        ///
+        /// Returns
+        /// -------
+        /// HiddenMarkovModel
+        ///     This model, fitted.
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When the sequences do not match the emissions or ``labels`` and ``allowed`` leave a
+        ///     row no state.
+        /// ConvergenceError
+        ///     When every restart degenerates.
+        #[pyo3(signature = (sequences, *, holes=None, labels=None, allowed=None, data=None))]
+        fn fit<'py>(
+            mut slf: PyRefMut<'py, Self>,
+            py: Python<'py>,
+            sequences: &Bound<'py, PyAny>,
+            holes: Option<&Bound<'py, PyAny>>,
+            labels: Option<&Bound<'py, PyAny>>,
+            allowed: Option<&Bound<'py, PyAny>>,
+            data: Option<&Bound<'py, PyAny>>,
+        ) -> PyResult<PyRefMut<'py, Self>> {
+            let c = slf.common.clone();
+            let (inp, family) = c.fit_input(
+                slf.emissions.as_deref(),
+                sequences,
+                holes,
+                labels,
+                allowed,
+                data,
+            )?;
+            let letters = c.init_letters(
+                "ste",
+                &[
+                    ('s', slf.start.is_some()),
+                    ('t', slf.transition.is_some()),
+                    ('e', slf.emissions.is_some()),
+                ],
+            );
+            let mut opts = c.fit_options(&letters)?;
+            if slf.implementation == "scaled" {
+                opts.implementation = Implementation::Scaled;
+            }
+            let (start, transition, emissions) = (
+                slf.start.clone(),
+                slf.transition.clone(),
+                slf.emissions.clone(),
+            );
+            let (model, report) = py
+                .detach(|| -> VResult<_> {
+                    let clamps = inp.clamps.as_deref();
+                    let mut stream = Stream::new(c.seed, &[tag::INIT, 0]);
+                    let mut m = Hmm::initialize(
+                        c.n_states,
+                        &family,
+                        &inp.seqs,
+                        clamps,
+                        &opts.priors,
+                        &mut stream,
+                    )?;
+                    match emissions {
+                        Some(e) => m.emissions = e,
+                        None => set_pseudocount(&mut m.emissions, c.pseudocount),
+                    }
+                    if let Some(s) = start {
+                        m.start = s;
+                    }
+                    if let Some(t) = transition {
+                        m.transition = t;
+                    }
+                    let mut m = Hmm::new(m.start, m.transition, m.emissions)?;
+                    let report = m.fit(&family, &inp.seqs, clamps, &opts)?;
+                    Ok((m, report))
+                })
+                .map_err(to_rust)?;
+            slf.history = report.history;
+            slf.converged = report.converged;
+            slf.n_iter = report.n_iter;
+            slf.model = Some(model);
+            Ok(slf)
+        }
+
+        /// "up" or "down": the order in which rows are read.
+        #[getter]
+        fn direction(&self) -> &'static str {
+            match self.common.direction {
+                Direction::Up => "up",
+                Direction::Down => "down",
+            }
+        }
+    }
+);
 
 pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyCategorical>()?;

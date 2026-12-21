@@ -1,8 +1,9 @@
+use transiograms_core::matrix::check_probabilities;
 use transiograms_core::numerics::{golden_section, nelder_mead};
 use transiograms_core::{Mat, RateMatrix, Result, TransitionMatrix, convergence, invalid};
 
 use crate::experimental::Experimental;
-use crate::model1d::{Entry, Model1D, Structure, check_proportions};
+use crate::model1d::{Entry, Model1D, Structure};
 
 fn check_experimental(exp: &Experimental) -> Result<usize> {
     let n = exp.lags.len();
@@ -103,7 +104,7 @@ impl Model1D {
             Some(p) => p.to_vec(),
             None => start.stationary()?,
         };
-        check_proportions(&p, k)?;
+        check_probabilities(&p, k)?;
         if k == 1 {
             return Ok(Model1D::Markov {
                 proportions: p,
@@ -124,7 +125,7 @@ impl Model1D {
             RateMatrix::from_partial(&partial, &p, q)
         };
         let s = start.matrix();
-        let floor = 1e-6 * s.iter().fold(0.0, |a: f64, v| a.max(v.abs()));
+        let floor = 1e-6 * s.amax();
         let mut shrink = 1.0;
         let x0 = loop {
             let x: Vec<f64> = others
@@ -195,7 +196,7 @@ impl Model1D {
         complement: &[usize],
     ) -> Result<Self> {
         let k = check_experimental(exp)?;
-        check_proportions(proportions, k)?;
+        check_probabilities(proportions, k)?;
         if structures.len() != 1 && structures.len() != k * k {
             return invalid(format!(
                 "give 1 or k * k = {} structures, not {}",
@@ -207,10 +208,9 @@ impl Model1D {
             return invalid(format!("give {k} complement columns, each below {k}"));
         }
         let rows = usable_rows(exp);
-        let positive: Vec<f64> = rows.iter().map(|r| r.0).collect();
         let (Some(first), Some(last)) = (
-            positive.iter().copied().reduce(f64::min),
-            positive.iter().copied().reduce(f64::max),
+            rows.iter().map(|r| r.0).reduce(f64::min),
+            rows.iter().map(|r| r.0).reduce(f64::max),
         ) else {
             return invalid("the experimental transiogram has no non-empty rows");
         };
@@ -237,9 +237,7 @@ impl Model1D {
         }
         Self::entrywise(proportions.to_vec(), entries, complement.to_vec(), last)
     }
-}
 
-impl Model1D {
     /// Experimental minus model `t_ij` at each lag of `exp` (the mean lag of its pairs when known,
     /// the nominal lag otherwise): the misfit `fit_markov` and `fit_entrywise` minimise, weighted
     /// there by the tail totals. NaN where the experimental entry is NaN.

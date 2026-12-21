@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use transiograms_core::special::chi2_sf;
-use transiograms_core::{Code, Mat, Result, SequenceSet, invalid, numerics::quasi_independence};
+use transiograms_core::{
+    Code, Mat, Result, SequenceSet, invalid, memory, numerics::quasi_independence,
+};
 
 use crate::fit::{FitOptions, Kind, MarkovChain, embedded_fit, sequences, tally};
 
@@ -45,34 +47,52 @@ pub struct OrderTable {
     pub n_transitions: usize,
 }
 
-fn method_name(method: Method) -> &'static str {
-    match method {
-        Method::G => "g",
-        Method::Pearson => "pearson",
-    }
+struct StatAcc {
+    method: Method,
+    stat: f64,
+    small: usize,
+    allowed: usize,
 }
 
-/// `(statistic, cells with E < 5, allowed cells)` over `(observed, expected, allowed)`.
-fn statistic(cells: impl Iterator<Item = (f64, f64, bool)>, method: Method) -> (f64, usize, usize) {
-    let (mut stat, mut small, mut allowed) = (0.0, 0, 0);
-    for (o, e, ok) in cells {
-        if !ok {
-            continue;
+impl StatAcc {
+    fn new(method: Method) -> Self {
+        Self {
+            method,
+            stat: 0.0,
+            small: 0,
+            allowed: 0,
         }
-        allowed += 1;
-        if e < 5.0 {
-            small += 1;
-        }
-        if e <= 0.0 {
-            continue;
-        }
-        stat += match method {
-            Method::Pearson => (o - e) * (o - e) / e,
-            Method::G if o > 0.0 => 2.0 * o * (o / e).ln(),
-            Method::G => 0.0,
-        };
     }
-    (stat.max(0.0), small, allowed)
+
+    fn push(&mut self, obs: f64, exp: f64) {
+        self.allowed += 1;
+        if exp < 5.0 {
+            self.small += 1;
+        }
+        if exp > 0.0 {
+            self.stat += match self.method {
+                Method::Pearson => (obs - exp) * (obs - exp) / exp,
+                Method::G if obs > 0.0 => 2.0 * obs * (obs / exp).ln(),
+                Method::G => 0.0,
+            };
+        }
+    }
+
+    fn finish(self, name: &str, df: usize, expected: Mat) -> TestResult {
+        let method = match self.method {
+            Method::G => "g",
+            Method::Pearson => "pearson",
+        };
+        result(
+            name,
+            method,
+            self.stat.max(0.0),
+            df,
+            expected,
+            self.small,
+            self.allowed,
+        )
+    }
 }
 
 fn result(
@@ -80,7 +100,7 @@ fn result(
     method: &str,
     stat: f64,
     df: usize,
-    expected: Option<Mat>,
+    expected: Mat,
     small: usize,
     allowed: usize,
 ) -> TestResult {
@@ -94,7 +114,7 @@ fn result(
         } else {
             chi2_sf(stat, df as f64)
         },
-        expected,
+        expected: Some(expected),
         small_expected: if allowed == 0 {
             0.0
         } else {
@@ -134,6 +154,11 @@ fn independence_expected(
     if structural_diagonal {
         let keep = kept(n);
         let r = keep.len();
+        if r <= 2 {
+            return invalid(format!(
+                "an embedded chain with {r} categories always alternates; no test exists"
+            ));
+        }
         let rows: Vec<f64> = keep
             .iter()
             .map(|&i| keep.iter().map(|&j| n[(i, j)]).sum())
@@ -142,11 +167,6 @@ fn independence_expected(
             .iter()
             .map(|&j| keep.iter().map(|&i| n[(i, j)]).sum())
             .collect();
-        if r <= 2 {
-            return invalid(format!(
-                "an embedded chain with {r} categories always alternates; no test exists"
-            ));
-        }
         let q = quasi_independence(&rows, &cols, 1e-13, 100_000)?;
         for (a, &i) in keep.iter().enumerate() {
             for (b, &j) in keep.iter().enumerate() {
@@ -200,20 +220,15 @@ impl MarkovChain {
         } else {
             (r - 1) * (ck.len() - 1)
         };
-        let cells = rk.iter().flat_map(|&i| ck.iter().map(move |&j| (i, j)));
-        let (stat, small, allowed) = statistic(
-            cells.map(|(i, j)| (n[(i, j)], e[(i, j)], !(structural && i == j))),
-            method,
-        );
-        Ok(result(
-            "independence",
-            method_name(method),
-            stat,
-            df,
-            Some(e),
-            small,
-            allowed,
-        ))
+        let mut acc = StatAcc::new(method);
+        for &i in &rk {
+            for &j in &ck {
+                if !(structural && i == j) {
+                    acc.push(n[(i, j)], e[(i, j)]);
+                }
+            }
+        }
+        Ok(acc.finish("independence", df, e))
     }
 
     /// Bowker on counts.
@@ -236,15 +251,7 @@ impl MarkovChain {
                 }
             }
         }
-        Ok(result(
-            "symmetry",
-            "bowker",
-            stat,
-            df,
-            Some(e),
-            small,
-            2 * df,
-        ))
+        Ok(result("symmetry", "bowker", stat, df, e, small, 2 * df))
     }
 
     /// `Pi_obs - Pi_expected` under quasi-independence (Miall 1973), or under ordinary
@@ -301,18 +308,11 @@ fn check_histories(
         .sum();
     // Per distinct history (at most one per position): its key, its row, two Vec headers and a
     // B-tree slot.
-    let per = (order as u64)
-        .checked_mul(4)
-        .and_then(|b| b.checked_add(m as u64 * 8 + 80));
-    match per
-        .and_then(|p| p.checked_mul(positions))
-        .and_then(|b| b.checked_mul(copies)?.checked_add(extra))
-    {
-        Some(b) => transiograms_core::memory::check(b, None, "order test history tables"),
-        None => invalid(format!(
-            "order {order} with {m} categories overflows the address space"
-        )),
-    }
+    let needed = memory::product(&[order as u64, 4])
+        .and_then(|key| memory::sum(&[key, memory::product(&[m as u64, 8])?, 80]))
+        .and_then(|per| memory::product(&[per, positions, copies]))
+        .and_then(|tables| memory::sum(&[tables, extra]));
+    memory::check_opt(needed, None, "order test history tables")
 }
 
 fn fixed_order_test(
@@ -339,54 +339,43 @@ fn fixed_order_test(
     }
     check_histories(seqs, m, order, 2, (n_hist * m * 8) as u64)?;
     let fine = history_counts(seqs, m, order, order);
-    let mut coarse: BTreeMap<Vec<Code>, Vec<f64>> = BTreeMap::new();
-    for (s, row) in &fine {
-        let c = coarse
-            .entry(s[1..].to_vec())
-            .or_insert_with(|| vec![0.0; m]);
-        for j in 0..m {
-            c[j] += row[j];
-        }
-    }
     if fine.is_empty() {
         return invalid(format!(
             "no run is longer than {order} steps; give longer sequences"
         ));
     }
-    let mut expected = Mat::zeros(n_hist, m);
-    let index = |s: &[Code]| s.iter().fold(0usize, |a, &c| a * m + c as usize);
-    let mut cells = Vec::new();
+    let mut coarse: BTreeMap<&[Code], (Vec<f64>, usize)> = BTreeMap::new();
     for (s, row) in &fine {
-        let c = &coarse[&s[1..]];
-        let ct: f64 = c.iter().sum();
-        let rt: f64 = row.iter().sum();
+        let (c, rows) = coarse.entry(&s[1..]).or_insert_with(|| (vec![0.0; m], 0));
+        *rows += 1;
         for j in 0..m {
-            let e = rt * c[j] / ct;
-            expected[(index(s), j)] = e;
-            cells.push((row[j], e, true));
+            c[j] += row[j];
         }
     }
-    let mut df = 0;
-    for (s1, c) in &coarse {
-        let rows = fine.keys().filter(|s| &s[1..] == s1.as_slice()).count();
-        let cols = c.iter().filter(|&&v| v > 0.0).count();
-        df += rows.saturating_sub(1) * cols.saturating_sub(1);
+    let mut expected = Mat::zeros(n_hist, m);
+    let mut acc = StatAcc::new(method);
+    for (s, row) in &fine {
+        let c = &coarse[&s[1..]].0;
+        let (ct, rt): (f64, f64) = (c.iter().sum(), row.iter().sum());
+        let row_idx = s.iter().fold(0usize, |a, &code| a * m + code as usize);
+        for j in 0..m {
+            let e = rt * c[j] / ct;
+            expected[(row_idx, j)] = e;
+            acc.push(row[j], e);
+        }
     }
-    let (stat, small, allowed) = statistic(cells.into_iter(), method);
+    let df: usize = coarse
+        .values()
+        .map(|(c, rows)| {
+            rows.saturating_sub(1) * c.iter().filter(|&&v| v > 0.0).count().saturating_sub(1)
+        })
+        .sum();
     let name = if order == 1 {
         "independence".to_string()
     } else {
         format!("order {order} vs {}", order - 1)
     };
-    Ok(result(
-        &name,
-        method_name(method),
-        stat,
-        df,
-        Some(expected),
-        small,
-        allowed,
-    ))
+    Ok(acc.finish(&name, df, expected))
 }
 
 fn embedded_order2_test(seqs: &[Vec<Code>], m: usize, method: Method) -> Result<TestResult> {
@@ -398,7 +387,7 @@ fn embedded_order2_test(seqs: &[Vec<Code>], m: usize, method: Method) -> Result<
         }
     }
     let mut expected = Mat::zeros(m * m, m);
-    let mut cells = Vec::new();
+    let mut acc = StatAcc::new(method);
     let mut df = 0;
     for j in 0..m {
         let nij: Vec<f64> = (0..m)
@@ -418,7 +407,9 @@ fn embedded_order2_test(seqs: &[Vec<Code>], m: usize, method: Method) -> Result<
             for k in (0..m).filter(|&k| k != j) {
                 let e = nij[i] * njk[k] / nj;
                 expected[(i * m + j, k)] = e;
-                cells.push((n[at(i, j, k)], e, nij[i] > 0.0));
+                if nij[i] > 0.0 {
+                    acc.push(n[at(i, j, k)], e);
+                }
             }
         }
     }
@@ -427,16 +418,7 @@ fn embedded_order2_test(seqs: &[Vec<Code>], m: usize, method: Method) -> Result<
             "no middle category has two predecessors and two successors; no order 2 test exists",
         );
     }
-    let (stat, small, allowed) = statistic(cells.into_iter(), method);
-    Ok(result(
-        "order 2 vs 1",
-        method_name(method),
-        stat,
-        df,
-        Some(expected),
-        small,
-        allowed,
-    ))
+    Ok(acc.finish("order 2 vs 1", df, expected))
 }
 
 /// Order `order` against `order - 1`. Fixed: Anderson and Goodman on k-histories, the first
@@ -550,7 +532,7 @@ pub fn homogeneity_test(
     let pooled = counts.iter().fold(Mat::zeros(m, m), |a, c| a + c);
     let structural = embedded_fit(opts);
     let mut expected = Mat::zeros(groups.len() * m, m);
-    let mut cells = Vec::new();
+    let mut acc = StatAcc::new(method);
     let mut df = 0;
     for i in 0..m {
         let pr: f64 = pooled.row(i).sum();
@@ -567,18 +549,11 @@ pub fn homogeneity_test(
             for j in (0..m).filter(|&j| !(structural && i == j)) {
                 let e = hr * pooled[(i, j)] / pr;
                 expected[(h * m + i, j)] = e;
-                cells.push((c[(i, j)], e, hr > 0.0));
+                if hr > 0.0 {
+                    acc.push(c[(i, j)], e);
+                }
             }
         }
     }
-    let (stat, small, allowed) = statistic(cells.into_iter(), method);
-    Ok(result(
-        "homogeneity",
-        method_name(method),
-        stat,
-        df,
-        Some(expected),
-        small,
-        allowed,
-    ))
+    Ok(acc.finish("homogeneity", df, expected))
 }

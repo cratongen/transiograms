@@ -46,15 +46,16 @@ pub fn simulate(
     let per_output =
         (size_of::<Result<(f64, Vec<f64>)>>() + size_of::<f64>() + size_of::<Vec<f64>>()) as u64
             + history;
-    let held = (n as u64)
-        .saturating_mul(n_cells as u64)
-        .saturating_mul(size_of::<Code>() as u64)
-        .saturating_add(n_cells as u64)
-        .saturating_add((n as u64).saturating_mul(per_output))
-        .saturating_add(in_flight.saturating_mul(per_realization));
+    let held = (|| {
+        let codes = memory::product(&[n as u64, n_cells as u64, size_of::<Code>() as u64])?;
+        let out = memory::product(&[n as u64, per_output])?;
+        let run = memory::product(&[in_flight, per_realization])?;
+        memory::sum(&[codes, n_cells as u64, out, run])
+    })();
     let budget = opts.memory.or_else(memory::available_bytes);
-    memory::check(held, budget, "tprogs_simulate realizations")?;
-    let (table, max_data) = crate::search_table(model, grid, opts, budget, held)?;
+    memory::check_opt(held, budget, "tprogs_simulate realizations")?;
+    let (table, max_data) =
+        crate::search_table(model, grid, opts, budget, held.unwrap_or(u64::MAX))?;
     let nb = Neighbourhood::new(model, grid, &table);
     let mut frozen = vec![false; n_cells];
     for &cell in &hard.cells {
@@ -71,9 +72,7 @@ pub fn simulate(
         .enumerate()
         .map(|(r, codes)| {
             let r = r as u64;
-            for (&cell, &code) in hard.cells.iter().zip(&hard.codes) {
-                codes[cell] = code;
-            }
+            hard.write_to(codes);
             let mut order = Vec::with_capacity(path_len);
             order.extend((0..n_cells).filter(|&c| !frozen[c] && mask.is_none_or(|m| m[c])));
             Stream::new(opts.seed, &[r, tag::PATH]).shuffle(&mut order);

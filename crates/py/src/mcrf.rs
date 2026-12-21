@@ -3,7 +3,7 @@
 use pyo3::prelude::*;
 use transiograms_mcrf::{Neighbourhood, Options};
 
-use crate::args::to_rust;
+use crate::args::{opt_map, to_rust};
 use crate::invalid;
 use crate::tpsim::{PyPrediction, PyRealizations, hard};
 use crate::transiogram::PyTransitionModel;
@@ -33,10 +33,7 @@ fn options(
     memory: Option<u64>,
 ) -> PyResult<Options> {
     Ok(Options {
-        neighbourhood: match neighbours.filter(|o| !o.is_none()) {
-            Some(o) => neighbourhood(o)?,
-            None => Neighbourhood::Sectors,
-        },
+        neighbourhood: opt_map(neighbours, neighbourhood)?.unwrap_or(Neighbourhood::Sectors),
         closeness_limit,
         n_realizations: n,
         seed,
@@ -170,14 +167,7 @@ fn mcrf_simulate<'py>(
             transiograms_mcrf::simulate(&model.0, &h.grid, h.mask.as_deref(), &h.snapped, &opts)
         })
         .map_err(to_rust)?;
-    Ok(PyRealizations {
-        r,
-        memory,
-        grid: h.grid,
-        categories: h.categories,
-        crs: h.crs,
-        length_unit: h.length_unit,
-    })
+    Ok(h.into_realizations(r, memory))
 }
 
 pub fn register(m: &Bound<PyModule>) -> PyResult<()> {

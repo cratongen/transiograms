@@ -40,9 +40,7 @@ impl FitQuality {
     /// Ensemble proportions, averaged over realizations with active cells.
     pub fn mean_proportions(&self) -> Vec<f64> {
         (0..self.k)
-            .map(|c| {
-                finite_mean((0..self.n_realizations).map(|r| self.proportions[r * self.k + c]))
-            })
+            .map(|c| mean_se((0..self.n_realizations).map(|r| self.proportions[r * self.k + c])).0)
             .collect()
     }
 
@@ -79,13 +77,22 @@ impl FitQuality {
     }
 }
 
-fn finite_mean(values: impl Iterator<Item = f64>) -> f64 {
-    let (mut s, mut n) = (0.0, 0usize);
-    for v in values.filter(|v| v.is_finite()) {
-        s += v;
+fn mean_se(values: impl Iterator<Item = f64>) -> (f64, f64) {
+    let (mut n, mut mean, mut m2) = (0usize, 0.0, 0.0);
+    for x in values.filter(|v| v.is_finite()) {
         n += 1;
+        let d = x - mean;
+        mean += d / n as f64;
+        m2 += d * (x - mean);
     }
-    if n == 0 { f64::NAN } else { s / n as f64 }
+    match n {
+        0 => (f64::NAN, f64::NAN),
+        1 => (mean, f64::NAN),
+        _ => {
+            let c = n as f64;
+            (mean, (m2 / ((c - 1.0) * c)).sqrt())
+        }
+    }
 }
 
 /// Compares `sims` with `model` at offsets `l * d` for each direction `d` and `l = 1..=n_lags`,
@@ -114,11 +121,7 @@ pub fn fit_quality(
     if n == 0 {
         return invalid("realizations must hold at least one realization");
     }
-    if let Some(m) = mask
-        && m.len() != cells
-    {
-        return invalid(format!("mask has {} values for {cells} cells", m.len()));
-    }
+    grid.check_mask(mask)?;
     if directions.is_empty() || directions.contains(&[0; 3]) {
         return invalid("directions must be non-empty and non-zero");
     }
@@ -126,13 +129,15 @@ pub fn fit_quality(
         return invalid("n_lags must be at least 1");
     }
     check_codes(&sims.codes, k)?;
-    let m = (directions.len() as u64).saturating_mul(n_lags as u64);
-    let mat = size_of::<Mat>() as u64 + 8 * (k as u64).pow(2);
-    let needed = m
-        .saturating_mul(mat)
-        .saturating_mul(n as u64 + 4)
-        .saturating_add(8 * (n as u64).saturating_mul(k as u64));
-    memory::check(needed, None, "fit-quality report")?;
+    let m = memory::product(&[directions.len() as u64, n_lags as u64]);
+    let needed = m.and_then(|m| {
+        let mat = memory::product(&[8, k as u64, k as u64])?.checked_add(size_of::<Mat>() as u64)?;
+        let mats = memory::product(&[m, mat, n as u64 + 4])?;
+        let props = memory::product(&[8, n as u64, k as u64])?;
+        mats.checked_add(props)
+    });
+    memory::check_opt(needed, None, "fit-quality report")?;
+    let m = m.unwrap() as usize;
 
     let active = |c: usize| mask.is_none_or(|m| m[c]);
     let mut proportions = vec![0.0; n * k];
@@ -148,8 +153,8 @@ pub fn fit_quality(
         row.iter_mut().for_each(|v| *v /= total);
     }
 
-    let mut offsets = Vec::with_capacity(m as usize);
-    let mut per: Vec<Vec<Mat>> = Vec::with_capacity(m as usize);
+    let mut offsets = Vec::with_capacity(m);
+    let mut per: Vec<Vec<Mat>> = Vec::with_capacity(m);
     for &d in directions {
         offsets.extend((1..=n_lags as i64).map(|l| d.map(|v| v.saturating_mul(l))));
         let mut by_lag = vec![Vec::with_capacity(n); n_lags];
@@ -169,20 +174,14 @@ pub fn fit_quality(
     let mut mean = Vec::with_capacity(offsets.len());
     let mut standard_error = Vec::with_capacity(offsets.len());
     for ps in &per {
-        let mu = Mat::from_fn(k, k, |i, j| finite_mean(ps.iter().map(|p| p[(i, j)])));
-        let se = Mat::from_fn(k, k, |i, j| {
-            let v: Vec<f64> = ps
-                .iter()
-                .map(|p| p[(i, j)])
-                .filter(|v| v.is_finite())
-                .collect();
-            if v.len() < 2 {
-                return f64::NAN;
+        let (mut mu, mut se) = (Mat::zeros(k, k), Mat::zeros(k, k));
+        for i in 0..k {
+            for j in 0..k {
+                let (m, s) = mean_se(ps.iter().map(|p| p[(i, j)]));
+                mu[(i, j)] = m;
+                se[(i, j)] = s;
             }
-            let c = v.len() as f64;
-            let var = v.iter().map(|x| (x - mu[(i, j)]).powi(2)).sum::<f64>() / (c - 1.0);
-            (var / c).sqrt()
-        });
+        }
         mean.push(mu);
         standard_error.push(se);
     }

@@ -7,9 +7,10 @@ use transiograms_core::{Categories, Grid, MISSING, Prediction, Realizations, Sna
 use transiograms_tpsim::{Options, QuenchOptions};
 use transiograms_transiogram::TransitionModel;
 
-use crate::args::{codes, column, coords, to_rust, vec1};
-use crate::core::{json, same_json, unjson};
+use crate::args::{codes_i64, resolve_points, to_rust, vec1};
+use crate::core::{json, unjson};
 use crate::invalid;
+use crate::protocol::grid_dict;
 use crate::transiogram::PyTransitionModel;
 
 pub(crate) struct HardResolved {
@@ -19,6 +20,19 @@ pub(crate) struct HardResolved {
     pub categories: Option<Categories>,
     pub crs: Option<String>,
     pub length_unit: Option<String>,
+}
+
+impl HardResolved {
+    pub(crate) fn into_realizations(self, r: Realizations, memory: Option<u64>) -> PyRealizations {
+        PyRealizations {
+            r,
+            memory,
+            grid: self.grid,
+            categories: self.categories,
+            crs: self.crs,
+            length_unit: self.length_unit,
+        }
+    }
 }
 
 /// Hard data snapped to the grid and the mask, checked against the model.
@@ -31,49 +45,32 @@ pub(crate) fn hard<'py>(
     data: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<HardResolved> {
     let (g, proto_mask, grid_crs, grid_lu, _, _) = crate::protocol::resolve_grid_target(grid)?;
-    let (xyz, c, categories, crs, length_unit) = if crate::protocol::is_protocol(xyz)?
-        || data
-            .filter(|d| !d.is_none())
-            .map(crate::protocol::is_protocol)
-            .transpose()?
-            .unwrap_or(false)
-    {
-        let pts = crate::protocol::points_from_protocol(xyz, codes, None, None, data)?;
-        let crs = crate::protocol::combine_crs(grid_crs.as_deref(), pts.crs.as_deref())?;
-        let lu =
-            crate::protocol::combine_length_unit(grid_lu.as_deref(), pts.length_unit.as_deref())?;
-        (pts.coords, pts.codes, pts.categories, crs, lu)
-    } else {
-        let Some(codes) = codes else {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "missing 1 required positional argument: 'codes'",
-            ));
-        };
-        let xyz = self::coords(&column(data, xyz, "coords")?, "coords")?;
-        let c = self::codes(&column(data, codes, "codes")?, "codes")?;
-        (xyz, c, None, grid_crs, grid_lu)
-    };
-    if xyz.len() != c.len() {
+    let pts = resolve_points(xyz, codes, None, None, data, false)?;
+    let crs = crate::protocol::combine_crs(grid_crs.as_deref(), pts.crs.as_deref())?;
+    let length_unit =
+        crate::protocol::combine_length_unit(grid_lu.as_deref(), pts.length_unit.as_deref())?;
+    if pts.coords.len() != pts.codes.len() {
         return Err(invalid(format!(
             "{} coordinates but {} codes",
-            xyz.len(),
-            c.len()
+            pts.coords.len(),
+            pts.codes.len()
         )));
     }
     let k = model.k();
-    if let Some(&bad) = c.iter().find(|&&c| c != MISSING && c as usize >= k) {
+    if let Some(&bad) = pts.codes.iter().find(|&&c| c != MISSING && c as usize >= k) {
         return Err(invalid(format!(
             "code {bad} is not one of the model's {k} categories"
         )));
     }
     let m = crate::protocol::merge_masks(proto_mask, mask, g.n_cells())?;
-    let s = g.snap(&xyz, &c, m.as_deref()).map_err(to_rust)?;
-    let categories = categories.filter(|cat| cat.len() == k);
+    let snapped = g
+        .snap(&pts.coords, &pts.codes, m.as_deref())
+        .map_err(to_rust)?;
     Ok(HardResolved {
         grid: g,
-        snapped: s,
+        snapped,
         mask: m,
-        categories,
+        categories: pts.categories.filter(|cat| cat.len() == k),
         crs,
         length_unit,
     })
@@ -90,15 +87,6 @@ fn valid_codes(c: &[u32], k: usize, what: &str) -> PyResult<()> {
         ))),
         None => Ok(()),
     }
-}
-
-fn codes_i64<'py>(py: Python<'py>, c: &[u32]) -> Bound<'py, PyArray1<i64>> {
-    PyArray1::from_vec(
-        py,
-        c.iter()
-            .map(|&c| if c == MISSING { -1 } else { c as i64 })
-            .collect(),
-    )
 }
 
 /// Category probabilities at every cell.
@@ -133,74 +121,43 @@ fn codes_i64<'py>(py: Python<'py>, c: &[u32]) -> Bound<'py, PyArray1<i64>> {
 #[pyclass(module = "transiograms", name = "Prediction", frozen)]
 pub struct PyPrediction(pub Prediction);
 
-#[pymethods]
-impl PyPrediction {
-    /// ``(n_cells, k)`` category probabilities, rows summing to 1; NaN outside the mask.
-    #[getter]
-    fn probabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        probabilities(py, self.0.k, &self.0.probabilities)
-    }
-    /// int64 most probable category (lowest code on ties), -1 outside the mask.
-    #[getter]
-    fn most_likely<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
-        codes_i64(py, &self.0.most_likely)
-    }
-    /// Shannon entropy of ``probabilities`` over ``ln k``, in [0, 1].
-    #[getter]
-    fn entropy<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        vec1(py, self.0.entropy.clone())
-    }
-    /// Fraction of cells whose probabilities were clipped to [0, 1] and renormalised.
-    #[getter]
-    fn corrected(&self) -> f64 {
-        self.0.corrected
-    }
-    /// JSON text of this object; ``Prediction.from_json`` reads it back.
-    ///
-    /// Returns
-    /// -------
-    /// str
-    fn to_json(&self) -> PyResult<String> {
-        json(&self.0)
-    }
-    /// Prediction from the text written by ``to_json``.
-    ///
-    /// Parameters
-    /// ----------
-    /// text : str
-    ///
-    /// Returns
-    /// -------
-    /// Prediction
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``text`` is not Prediction JSON or describes an invalid Prediction.
-    #[staticmethod]
-    fn from_json(text: &str) -> PyResult<Self> {
-        let p: Prediction = unjson(text, "Prediction")?;
-        let cells = p.most_likely.len();
-        if p.k == 0 || p.probabilities.len() != cells * p.k || p.entropy.len() != cells {
-            return Err(invalid(format!(
-                "Prediction JSON with {cells} cells needs k >= 1, {cells} * k probabilities and \
-                 {cells} entropies"
-            )));
+py_class_impl! {
+    impl PyPrediction {
+        fn __repr__(&self) -> String {
+            format!(
+                "Prediction(n_cells={}, k={}, corrected={})",
+                self.0.most_likely.len(),
+                self.0.k,
+                self.0.corrected
+            )
         }
-        valid_codes(&p.most_likely, p.k, "most_likely")?;
-        Ok(Self(p))
     }
-    fn __eq__(&self, other: PyRef<Self>) -> PyResult<bool> {
-        same_json(&self.0, &other.0)
+    getters {
+        /// ``(n_cells, k)`` category probabilities, rows summing to 1; NaN outside the mask.
+        probabilities(self, py) -> PyResult<Bound<'py, PyArray2<f64>>> => probabilities(py, self.0.k, &self.0.probabilities);
+        /// int64 most probable category (lowest code on ties), -1 outside the mask.
+        most_likely(self, py) -> Bound<'py, PyArray1<i64>> => codes_i64(py, &self.0.most_likely);
+        /// Shannon entropy of ``probabilities`` over ``ln k``, in [0, 1].
+        entropy(self, py) -> Bound<'py, PyArray1<f64>> => vec1(py, self.0.entropy.clone());
+        /// Fraction of cells whose probabilities were clipped to [0, 1] and renormalised.
+        corrected(self) -> f64 => self.0.corrected;
     }
-    fn __repr__(&self) -> String {
-        format!(
-            "Prediction(n_cells={}, k={}, corrected={})",
-            self.0.most_likely.len(),
-            self.0.k,
-            self.0.corrected
-        )
-    }
+    json: custom(
+        |s| json(&s.0),
+        |text| {
+            let p: Prediction = unjson(text, "Prediction")?;
+            let cells = p.most_likely.len();
+            if p.k == 0 || p.probabilities.len() != cells * p.k || p.entropy.len() != cells {
+                return Err(invalid(format!(
+                    "Prediction JSON with {cells} cells needs k >= 1, {cells} * k probabilities and \
+                     {cells} entropies"
+                )));
+            }
+            valid_codes(&p.most_likely, p.k, "most_likely")?;
+            Ok(Self(p))
+        },
+        eq_json
+    )
 }
 
 /// Categorical grid realizations.
@@ -273,169 +230,130 @@ impl PyRealizations {
     }
 }
 
-#[pymethods]
-impl PyRealizations {
-    /// int64 ``(n, n_cells)``, cells x fastest, -1 outside the mask.
-    #[getter]
-    fn realizations<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<i64>>> {
-        let (n, cells) = (self.r.n, self.r.n_cells);
-        memory::check(
-            (n as u64).saturating_mul(cells as u64 * 8),
-            self.memory,
-            "int64 realizations",
-        )
-        .map_err(to_rust)?;
-        codes_i64(py, &self.r.codes).reshape([n, cells])
-    }
-    /// ``(n, k)`` category proportions of each realization over active cells.
-    #[getter]
-    fn proportions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let (n, cells, k) = (self.r.n, self.r.n_cells, self.r.k);
-        let mut p = vec![0.0; n * k];
-        for r in 0..n {
-            let row = &self.r.codes[r * cells..(r + 1) * cells];
-            let active = row.iter().filter(|&&c| c != MISSING).count().max(1) as f64;
-            for &c in row.iter().filter(|&&c| c != MISSING) {
-                p[r * k + c as usize] += 1.0 / active;
-            }
+py_class_impl! {
+    impl PyRealizations {
+        fn __len__(&self) -> usize {
+            self.r.n
         }
-        probabilities(py, k, &p)
-    }
-    /// ``(n_cells, k)`` frequency of each category over the realizations.
-    #[getter]
-    fn probabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        probabilities(py, self.r.k, &self.frequencies()?.probabilities)
-    }
-    /// int64 most frequent category per cell (lowest code on ties), -1 outside the mask.
-    #[getter]
-    fn most_likely<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
-        Ok(codes_i64(py, &self.frequencies()?.most_likely))
-    }
-    /// Shannon entropy of ``probabilities`` over ``ln k``, in [0, 1].
-    #[getter]
-    fn entropy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        Ok(vec1(py, self.frequencies()?.entropy))
-    }
-    /// ``(n,)`` fraction of cells clipped during sequential simulation (zeros for MCRF).
-    #[getter]
-    fn corrected<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        vec1(py, self.r.corrected.clone())
-    }
-    /// Quenching objective after each sweep, per realization (empty for MCRF).
-    #[getter]
-    fn objective<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        PyList::new(py, self.r.objective.iter().map(|o| vec1(py, o.clone())))
-    }
-    fn __len__(&self) -> usize {
-        self.r.n
-    }
-    /// JSON text of this object; ``Realizations.from_json`` reads it back.
-    ///
-    /// Returns
-    /// -------
-    /// str
-    fn to_json(&self) -> PyResult<String> {
-        memory::check(
-            (self.r.codes.len() as u64).saturating_mul(12),
-            self.memory,
-            "Realizations JSON",
-        )
-        .map_err(to_rust)?;
-        json(&self.r)
-    }
-    /// Realizations from the text written by ``to_json``.
-    ///
-    /// Parameters
-    /// ----------
-    /// text : str
-    ///
-    /// Returns
-    /// -------
-    /// Realizations
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``text`` is not Realizations JSON or describes an invalid Realizations.
-    #[staticmethod]
-    fn from_json(text: &str) -> PyResult<Self> {
-        let r: Realizations = unjson(text, "Realizations")?;
-        if r.k == 0 || r.n.checked_mul(r.n_cells) != Some(r.codes.len()) || r.corrected.len() != r.n
-        {
-            return Err(invalid(format!(
-                "Realizations JSON needs k >= 1, n * n_cells = {} * {} codes and n corrected values",
-                r.n, r.n_cells
-            )));
-        }
-        valid_codes(&r.codes, r.k, "codes")?;
-        let grid = Grid::new([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [r.n_cells.max(1), 1, 1])
-            .map_err(to_rust)?;
-        Ok(Self {
-            r,
-            memory: None,
-            grid,
-            categories: None,
-            crs: None,
-            length_unit: None,
-        })
-    }
-    fn __eq__(&self, other: PyRef<Self>) -> PyResult<bool> {
-        same_json(&self.r, &other.r)
-    }
-    fn __repr__(&self) -> String {
-        format!(
-            "Realizations(n={}, n_cells={}, k={})",
-            self.r.n, self.r.n_cells, self.r.k
-        )
-    }
 
-    /// Protocol v1 dictionary of these realizations on their grid (``kind="grid"``).
-    ///
-    /// Each realization column ``realization_0 .. realization_{n-1}`` is a 1D ``int32`` copy of the
-    /// stored codes, with ``-1`` for inactive cells.
-    ///
-    /// Returns
-    /// -------
-    /// dict
-    fn __minetypes__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let (n, cells, k) = (self.r.n, self.r.n_cells, self.r.k);
-        memory::check(
-            (n as u64).saturating_mul(cells as u64 * 4),
-            self.memory,
-            "int32 realizations protocol",
-        )
-        .map_err(to_rust)?;
-        let (names, colors): (Vec<String>, Option<Vec<String>>) = match &self.categories {
-            Some(c) if c.len() == k => (c.names.clone(), c.colors.clone()),
-            _ => ((0..k).map(|i| i.to_string()).collect(), None),
-        };
-        let columns = PyDict::new(py);
-        let categories = PyDict::new(py);
-        for i in 0..n {
-            let col_name = format!("realization_{i}");
-            let slice = &self.r.codes[i * cells..(i + 1) * cells];
-            let arr = crate::protocol::readonly_i32(py, slice)?;
-            columns.set_item(&col_name, arr)?;
-            let cat_entry = crate::protocol::category_entry_dict(py, &names, colors.as_deref())?;
-            categories.set_item(&col_name, cat_entry)?;
+        fn __repr__(&self) -> String {
+            format!(
+                "Realizations(n={}, n_cells={}, k={})",
+                self.r.n, self.r.n_cells, self.r.k
+            )
         }
-        let d = PyDict::new(py);
-        d.set_item("protocol", 1)?;
-        d.set_item("kind", "grid")?;
-        let o = self.grid.origin;
-        let s = self.grid.size;
-        let c = self.grid.count;
-        d.set_item("origin", (o[0], o[1], o[2]))?;
-        d.set_item("size", (s[0], s[1], s[2]))?;
-        d.set_item("count", (c[0], c[1], c[2]))?;
-        d.set_item("rotation", (0.0, 0.0, 0.0))?;
-        d.set_item("columns", columns)?;
-        d.set_item("units", PyDict::new(py))?;
-        d.set_item("categories", categories)?;
-        d.set_item("crs", self.crs.as_deref())?;
-        d.set_item("length_unit", self.length_unit.as_deref())?;
-        Ok(d)
+
+        /// Protocol v1 dictionary of these realizations on their grid (``kind="grid"``).
+        ///
+        /// Each realization column ``realization_0 .. realization_{n-1}`` is a 1D ``int32`` copy of the
+        /// stored codes, with ``-1`` for inactive cells.
+        ///
+        /// Returns
+        /// -------
+        /// dict
+        fn __minetypes__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            let (n, cells, k) = (self.r.n, self.r.n_cells, self.r.k);
+            memory::check(
+                (n as u64).saturating_mul(cells as u64 * 4),
+                self.memory,
+                "int32 realizations protocol",
+            )
+            .map_err(to_rust)?;
+            let (names, colors): (Vec<String>, Option<Vec<String>>) = match &self.categories {
+                Some(c) if c.len() == k => (c.names.clone(), c.colors.clone()),
+                _ => ((0..k).map(|i| i.to_string()).collect(), None),
+            };
+            let columns = PyDict::new(py);
+            let categories = PyDict::new(py);
+            for i in 0..n {
+                let col_name = format!("realization_{i}");
+                let slice = &self.r.codes[i * cells..(i + 1) * cells];
+                columns.set_item(&col_name, crate::protocol::readonly_i32(py, slice)?)?;
+                let cat_entry =
+                    crate::protocol::category_entry_dict(py, &names, colors.as_deref())?;
+                categories.set_item(&col_name, cat_entry)?;
+            }
+            grid_dict(
+                py,
+                &self.grid,
+                Some(columns),
+                Some(categories),
+                self.crs.as_deref(),
+                self.length_unit.as_deref(),
+            )
+        }
     }
+    getters {
+        /// int64 ``(n, n_cells)``, cells x fastest, -1 outside the mask.
+        realizations(self, py) -> PyResult<Bound<'py, PyArray2<i64>>> => {
+            let (n, cells) = (self.r.n, self.r.n_cells);
+            memory::check(
+                (n as u64).saturating_mul(cells as u64 * 8),
+                self.memory,
+                "int64 realizations",
+            )
+            .map_err(to_rust)?;
+            codes_i64(py, &self.r.codes).reshape([n, cells])
+        };
+        /// ``(n, k)`` category proportions of each realization over active cells.
+        proportions(self, py) -> PyResult<Bound<'py, PyArray2<f64>>> => {
+            let (n, cells, k) = (self.r.n, self.r.n_cells, self.r.k);
+            let mut p = vec![0.0; n * k];
+            for r in 0..n {
+                let row = &self.r.codes[r * cells..(r + 1) * cells];
+                let active = row.iter().filter(|&&c| c != MISSING).count().max(1) as f64;
+                for &c in row.iter().filter(|&&c| c != MISSING) {
+                    p[r * k + c as usize] += 1.0 / active;
+                }
+            }
+            probabilities(py, k, &p)
+        };
+        /// ``(n_cells, k)`` frequency of each category over the realizations.
+        probabilities(self, py) -> PyResult<Bound<'py, PyArray2<f64>>> => probabilities(py, self.r.k, &self.frequencies()?.probabilities);
+        /// int64 most frequent category per cell (lowest code on ties), -1 outside the mask.
+        most_likely(self, py) -> PyResult<Bound<'py, PyArray1<i64>>> => Ok(codes_i64(py, &self.frequencies()?.most_likely));
+        /// Shannon entropy of ``probabilities`` over ``ln k``, in [0, 1].
+        entropy(self, py) -> PyResult<Bound<'py, PyArray1<f64>>> => Ok(vec1(py, self.frequencies()?.entropy));
+        /// ``(n,)`` fraction of cells clipped during sequential simulation (zeros for MCRF).
+        corrected(self, py) -> Bound<'py, PyArray1<f64>> => vec1(py, self.r.corrected.clone());
+        /// Quenching objective after each sweep, per realization (empty for MCRF).
+        objective(self, py) -> PyResult<Bound<'py, PyList>> => PyList::new(py, self.r.objective.iter().map(|o| vec1(py, o.clone())));
+    }
+    json: custom(
+        |s| {
+            memory::check(
+                (s.r.codes.len() as u64).saturating_mul(12),
+                s.memory,
+                "Realizations JSON",
+            )
+            .map_err(to_rust)?;
+            json(&s.r)
+        },
+        |text| {
+            let r: Realizations = unjson(text, "Realizations")?;
+            if r.k == 0
+                || r.n.checked_mul(r.n_cells) != Some(r.codes.len())
+                || r.corrected.len() != r.n
+            {
+                return Err(invalid(format!(
+                    "Realizations JSON needs k >= 1, n * n_cells = {} * {} codes and n corrected values",
+                    r.n, r.n_cells
+                )));
+            }
+            valid_codes(&r.codes, r.k, "codes")?;
+            let grid = Grid::new([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [r.n_cells.max(1), 1, 1])
+                .map_err(to_rust)?;
+            Ok(Self {
+                r,
+                memory: None,
+                grid,
+                categories: None,
+                crs: None,
+                length_unit: None,
+            })
+        },
+        eq_json
+    )
 }
 
 /// Transition-probability cokriging (T-PROGS): category probabilities at every cell from the
@@ -615,14 +533,7 @@ fn tprogs_simulate<'py>(
             transiograms_tpsim::simulate(&model.0, &h.grid, h.mask.as_deref(), &h.snapped, &opts)
         })
         .map_err(to_rust)?;
-    Ok(PyRealizations {
-        r,
-        memory,
-        grid: h.grid,
-        categories: h.categories,
-        crs: h.crs,
-        length_unit: h.length_unit,
-    })
+    Ok(h.into_realizations(r, memory))
 }
 
 pub fn register(m: &Bound<PyModule>) -> PyResult<()> {

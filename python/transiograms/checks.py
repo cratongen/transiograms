@@ -10,9 +10,7 @@ _MAX_PATHS = 500_000
 def _logsumexp(x):
     x = np.asarray(x, dtype=float)
     m = np.max(x) if x.size else -np.inf
-    if not np.isfinite(m):
-        return m
-    return m + np.log(np.sum(np.exp(x - m)))
+    return m if not np.isfinite(m) else m + np.log(np.sum(np.exp(x - m)))
 
 
 def _paths(k, t):
@@ -22,17 +20,12 @@ def _paths(k, t):
 
 
 def _path_summary(paths, logp, k):
-    ll = _logsumexp(logp)
-    best = int(np.argmax(logp))
-    t = paths.shape[1]
+    ll, best = _logsumexp(logp), int(np.argmax(logp))
     with np.errstate(invalid="ignore"):
         q = np.exp(logp - ll) if np.isfinite(ll) else np.zeros_like(logp)
-    gamma = np.zeros((t, k))
-    for j in range(k):
-        gamma[:, j] = ((paths == j) * q[:, None]).sum(axis=0)
-    positive = q > 0
-    entropy = float(-np.sum(q[positive] * np.log(q[positive])))
-    return ll, paths[best].copy(), float(logp[best]), gamma, entropy
+    gamma = np.column_stack([((paths == j) * q[:, None]).sum(axis=0) for j in range(k)])
+    pos = q > 0
+    return ll, paths[best].copy(), float(logp[best]), gamma, float(-np.sum(q[pos] * np.log(q[pos])))
 
 
 # >>> chain

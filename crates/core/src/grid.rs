@@ -99,6 +99,19 @@ impl Grid {
         std::array::from_fn(|a| d[a] as f64 * self.size[a])
     }
 
+    pub fn check_mask(&self, mask: Option<&[bool]>) -> Result<()> {
+        if let Some(m) = mask
+            && m.len() != self.n_cells()
+        {
+            return invalid(format!(
+                "mask has {} values for {} cells",
+                m.len(),
+                self.n_cells()
+            ));
+        }
+        Ok(())
+    }
+
     pub fn snap(
         &self,
         coords: &[[f64; 3]],
@@ -112,15 +125,7 @@ impl Grid {
                 codes.len()
             ));
         }
-        if let Some(m) = mask
-            && m.len() != self.n_cells()
-        {
-            return invalid(format!(
-                "mask has {} values for {} cells",
-                m.len(),
-                self.n_cells()
-            ));
-        }
+        self.check_mask(mask)?;
         let mut outside = 0;
         let mut cells: BTreeMap<usize, (f64, Code, bool)> = BTreeMap::new();
         for (&xyz, &code) in coords.iter().zip(codes) {
@@ -166,6 +171,55 @@ pub struct Snapped {
     pub outside: usize,
 }
 
+impl Snapped {
+    /// Validates snapped cells and codes against `grid`, `mask`, and category count `k`.
+    pub fn validate(
+        &self,
+        grid: &Grid,
+        mask: Option<&[bool]>,
+        k: usize,
+        allow_duplicates: bool,
+    ) -> Result<()> {
+        if self.cells.len() != self.codes.len() {
+            return invalid(format!(
+                "{} hard cells but {} codes",
+                self.cells.len(),
+                self.codes.len()
+            ));
+        }
+        let n_cells = grid.n_cells();
+        let mut seen = if allow_duplicates {
+            None
+        } else {
+            Some(std::collections::HashSet::with_capacity(self.cells.len()))
+        };
+        for (&cell, &code) in self.cells.iter().zip(&self.codes) {
+            if cell >= n_cells {
+                return invalid(format!("hard cell {cell} is outside a {n_cells}-cell grid"));
+            }
+            if mask.is_some_and(|m| !m[cell]) {
+                return invalid(format!("hard cell {cell} is masked out"));
+            }
+            if code == MISSING || code as usize >= k {
+                return invalid(format!("hard code {code} is not in 0..{k}"));
+            }
+            if let Some(s) = seen.as_mut()
+                && !s.insert(cell)
+            {
+                return invalid(format!("duplicate hard cell {cell}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes hard codes into `codes` at their snapped cell indices.
+    pub fn write_to(&self, codes: &mut [Code]) {
+        for (&cell, &code) in self.cells.iter().zip(&self.codes) {
+            codes[cell] = code;
+        }
+    }
+}
+
 /// Per-cell probabilities (n_cells * k, row per cell); inactive cells hold NaN, most_likely MISSING.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -206,7 +260,7 @@ impl Prediction {
                 entropy.push(f64::NAN);
                 continue;
             }
-            let best = (0..k).fold(0, |b, i| if row[i] > row[b] { i } else { b });
+            let best = crate::numerics::argmax(row.iter().copied());
             most_likely.push(best as Code);
             let h: f64 = row.iter().filter(|&&p| p > 0.0).map(|&p| -p * p.ln()).sum();
             entropy.push(if k == 1 { 0.0 } else { h / (k as f64).ln() });

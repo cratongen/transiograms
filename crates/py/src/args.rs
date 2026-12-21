@@ -103,14 +103,157 @@ pub fn hole_ids(obj: Option<&Bound<PyAny>>, n: usize) -> PyResult<Vec<String>> {
         .collect()
 }
 
-pub fn direction(s: &str) -> PyResult<Direction> {
-    match s {
-        "up" => Ok(Direction::Up),
-        "down" => Ok(Direction::Down),
-        _ => Err(invalid(format!(
-            "direction must be \"up\" or \"down\", not {s:?}"
-        ))),
+/// Shared helper: maps an `Option<&Bound<PyAny>>` when present and not Python `None`.
+pub fn opt_map<'py, T>(
+    obj: Option<&Bound<'py, PyAny>>,
+    f: impl FnOnce(&Bound<'py, PyAny>) -> PyResult<T>,
+) -> PyResult<Option<T>> {
+    obj.filter(|o| !o.is_none()).map(f).transpose()
+}
+
+pub fn opt_floats(obj: Option<&Bound<PyAny>>, what: &str) -> PyResult<Option<Vec<f64>>> {
+    opt_map(obj, |o| floats(o, what))
+}
+
+pub fn opt_mat(obj: Option<&Bound<PyAny>>, what: &str) -> PyResult<Option<Mat>> {
+    opt_map(obj, |o| mat(o, what))
+}
+
+/// Flattens `obj` via `numpy.asarray(obj, dtype).reshape(-1).tolist()`.
+pub fn flat_list<'py>(obj: &Bound<'py, PyAny>, dtype: &str) -> PyResult<Bound<'py, PyAny>> {
+    asarray(obj, dtype)?
+        .call_method1("reshape", (-1i64,))?
+        .call_method0("tolist")
+}
+
+/// Parses a string into an enum variant, formatting the allowed labels identically on error.
+pub fn parse_enum<T: Copy>(s: &str, what: &str, variants: &[(&str, T)]) -> PyResult<T> {
+    if let Some(&(_, v)) = variants.iter().find(|&&(name, _)| name == s) {
+        return Ok(v);
     }
+    let names: Vec<String> = variants.iter().map(|(n, _)| format!("{n:?}")).collect();
+    let expected = match names.as_slice() {
+        [] => String::new(),
+        [a] => a.clone(),
+        [init @ .., last] => format!("{} or {last}", init.join(", ")),
+    };
+    Err(invalid(format!("{what} must be {expected}, not {s:?}")))
+}
+
+pub fn vec1_i64<'py>(
+    py: Python<'py>,
+    v: impl IntoIterator<Item = usize>,
+) -> Bound<'py, PyArray1<i64>> {
+    PyArray1::from_vec(py, v.into_iter().map(|x| x as i64).collect())
+}
+
+pub fn codes_i64<'py>(py: Python<'py>, cs: &[Code]) -> Bound<'py, PyArray1<i64>> {
+    PyArray1::from_vec(
+        py,
+        cs.iter()
+            .map(|&c| if c == MISSING { -1 } else { c as i64 })
+            .collect(),
+    )
+}
+
+/// Checks memory budget for an `(n, k, k)` float64 stack and fills it in place.
+pub fn try_stack_mats<'py>(
+    py: Python<'py>,
+    n: usize,
+    k: usize,
+    label: &str,
+    mut fill: impl FnMut(usize) -> PyResult<Mat>,
+) -> PyResult<Bound<'py, PyArray3<f64>>> {
+    let bytes = transiograms_core::memory::product(&[n as u64, k as u64, k as u64, 8]);
+    transiograms_core::memory::check_opt(bytes, None, label).map_err(to_rust)?;
+    let mut out = Array3::<f64>::zeros((n, k, k));
+    for idx in 0..n {
+        let m = fill(idx)?;
+        for i in 0..k {
+            for j in 0..k {
+                out[(idx, i, j)] = m[(i, j)];
+            }
+        }
+    }
+    Ok(out.into_pyarray(py))
+}
+
+/// Resolves point coordinates, codes, optional holes, and `k` from either a protocol object
+/// (in `coords` or `data`) or plain arrays.
+pub struct ResolvedPoints {
+    pub coords: Vec<[f64; 3]>,
+    pub codes: Vec<Code>,
+    pub holes: Option<Vec<String>>,
+    pub k: usize,
+    pub categories: Option<transiograms_core::Categories>,
+    pub crs: Option<String>,
+    pub length_unit: Option<String>,
+}
+
+pub fn resolve_points(
+    coords_arg: &Bound<PyAny>,
+    codes_arg: Option<&Bound<PyAny>>,
+    holes_arg: Option<&Bound<PyAny>>,
+    categories_arg: Option<&Bound<PyAny>>,
+    data_arg: Option<&Bound<PyAny>>,
+    allow_holes: bool,
+) -> PyResult<ResolvedPoints> {
+    let coords_is_proto = crate::protocol::is_protocol(coords_arg)?;
+    let data_is_proto = crate::protocol::is_opt_protocol(data_arg)?;
+    if coords_is_proto || data_is_proto {
+        let p = crate::protocol::points_from_protocol(
+            coords_arg,
+            codes_arg.filter(|o| !o.is_none()),
+            if allow_holes { holes_arg } else { None },
+            categories_arg,
+            data_arg,
+        )?;
+        let holes = if allow_holes {
+            p.hole_indices
+                .map(|v| v.into_iter().map(|i| i.to_string()).collect())
+        } else {
+            None
+        };
+        return Ok(ResolvedPoints {
+            coords: p.coords,
+            codes: p.codes,
+            holes,
+            k: p.k,
+            categories: p.categories,
+            crs: p.crs,
+            length_unit: p.length_unit,
+        });
+    }
+    let Some(c_arg) = codes_arg.filter(|o| !o.is_none()) else {
+        return Err(invalid("pass codes= alongside coords"));
+    };
+    let coords = coords(&column(data_arg, coords_arg, "coords")?, "coords")?;
+    let codes = codes(&column(data_arg, c_arg, "codes")?, "codes")?;
+    let k = categories_k(categories_arg, &codes)?;
+    let holes = if allow_holes {
+        opt_map(holes_arg, |h| {
+            hole_ids(Some(&column(data_arg, h, "holes")?), coords.len())
+        })?
+    } else {
+        None
+    };
+    Ok(ResolvedPoints {
+        coords,
+        codes,
+        holes,
+        k,
+        categories: None,
+        crs: None,
+        length_unit: None,
+    })
+}
+
+pub fn direction(s: &str) -> PyResult<Direction> {
+    parse_enum(
+        s,
+        "direction",
+        &[("up", Direction::Up), ("down", Direction::Down)],
+    )
 }
 
 /// The shared sequence-data keywords (spec section 5.2).
@@ -167,14 +310,8 @@ pub fn sequence_set_step(a: SequenceArgs) -> PyResult<(SequenceSet, Option<f64>)
         return Err(invalid(format!("gap must be >= 0, got {}", a.gap)));
     }
     let codes_is_proto = crate::protocol::is_protocol(&a.codes)?;
-    let data_is_proto = a
-        .data
-        .as_ref()
-        .filter(|d| !d.is_none())
-        .map(crate::protocol::is_protocol)
-        .transpose()?
-        .unwrap_or(false);
-    if codes_is_proto || data_is_proto {
+    let data_is_proto = crate::protocol::is_opt_protocol(a.data.as_ref())?;
+    let (codes, k, default_holes, default_iv, iv_cols) = if codes_is_proto || data_is_proto {
         let (proto_obj, code_arg) = if codes_is_proto {
             if a.data.as_ref().is_some_and(|d| !d.is_none()) {
                 return Err(invalid(
@@ -187,84 +324,52 @@ pub fn sequence_set_step(a: SequenceArgs) -> PyResult<(SequenceSet, Option<f64>)
         };
         let p =
             crate::protocol::sequence_from_protocol(proto_obj, code_arg, a.categories.as_ref())?;
-        let n = p.codes.len();
-        let iv_data = Some(p.iv_columns.as_any());
-        let holes = match a.holes.as_ref().filter(|o| !o.is_none()) {
-            Some(h) => hole_ids(Some(&column(iv_data, h, "holes")?), n)?,
-            None => p.holes_per_row,
-        };
-        let col = |o: &Option<Bound<'_, PyAny>>, what: &str| -> PyResult<Option<Vec<f64>>> {
-            o.as_ref()
-                .filter(|o| !o.is_none())
-                .map(|o| floats(&column(iv_data, o, what)?, what))
-                .transpose()
-        };
-        let (u_from, u_to, u_depth) = (
-            col(&a.from_, "from_")?,
-            col(&a.to, "to")?,
-            col(&a.depth, "depth")?,
-        );
-        if let Some(d) = u_depth {
-            if u_from.is_some() || u_to.is_some() {
-                return Err(invalid("give either from_ and to, or depth, not both"));
-            }
-            let step = match a.step {
-                Some(s) => s,
-                None => infer_step(&holes, &d)?,
-            };
-            let set =
-                SequenceSet::from_samples(&holes, &d, &p.codes, step, p.k).map_err(to_rust)?;
-            return Ok((set, Some(step)));
-        }
-        if u_from.is_some() != u_to.is_some() {
-            return Err(invalid("give from_ and to together"));
-        }
-        let from = u_from.unwrap_or(p.from);
-        let to = u_to.unwrap_or(p.to);
-        let set =
-            SequenceSet::from_intervals(&holes, &from, &to, &p.codes, p.k).map_err(to_rust)?;
-        return Ok((set, a.step));
-    }
-    let data = a.data.as_ref();
-    let col = |o: &Option<Bound<'_, PyAny>>, what: &str| -> PyResult<Option<Vec<f64>>> {
-        o.as_ref()
-            .filter(|o| !o.is_none())
-            .map(|o| floats(&column(data, o, what)?, what))
-            .transpose()
+        (
+            p.codes,
+            p.k,
+            Some(p.holes_per_row),
+            Some((p.from, p.to)),
+            Some(p.iv_columns),
+        )
+    } else {
+        let data = a.data.as_ref();
+        let c = codes(&column(data, &a.codes, "codes")?, "codes")?;
+        let k = categories_k(a.categories.as_ref(), &c)?;
+        (c, k, None, None, None)
     };
-    let codes = codes(&column(data, &a.codes, "codes")?, "codes")?;
+    let data = iv_cols.as_ref().map(|d| d.as_any()).or(a.data.as_ref());
     let n = codes.len();
-    let k = categories_k(a.categories.as_ref(), &codes)?;
-    let holes = match a.holes.as_ref().filter(|o| !o.is_none()) {
-        Some(h) => hole_ids(Some(&column(data, h, "holes")?), n)?,
-        None => hole_ids(None, n)?,
+    let holes = match opt_map(a.holes.as_ref(), |h| {
+        hole_ids(Some(&column(data, h, "holes")?), n)
+    })? {
+        Some(h) => h,
+        None => default_holes.unwrap_or_else(|| vec!["0".to_string(); n]),
     };
-    let (from, to, depth) = (
+    let col = |o: &Option<Bound<'_, PyAny>>, what: &str| -> PyResult<Option<Vec<f64>>> {
+        opt_map(o.as_ref(), |o| floats(&column(data, o, what)?, what))
+    };
+    let (u_from, u_to, u_depth) = (
         col(&a.from_, "from_")?,
         col(&a.to, "to")?,
         col(&a.depth, "depth")?,
     );
-    let (set, step) = match (from, to, depth) {
-        (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => {
+    if let Some(d) = u_depth {
+        if u_from.is_some() || u_to.is_some() {
             return Err(invalid("give either from_ and to, or depth, not both"));
         }
-        (Some(f), Some(t), None) => (
-            SequenceSet::from_intervals(&holes, &f, &t, &codes, k),
-            a.step,
-        ),
-        (Some(_), None, None) | (None, Some(_), None) => {
-            return Err(invalid("give from_ and to together"));
-        }
-        (None, None, Some(d)) => {
-            let step = match a.step {
-                Some(s) => s,
-                None => infer_step(&holes, &d)?,
-            };
-            (
-                SequenceSet::from_samples(&holes, &d, &codes, step, k),
-                Some(step),
-            )
-        }
+        let step = match a.step {
+            Some(s) => s,
+            None => infer_step(&holes, &d)?,
+        };
+        let set = SequenceSet::from_samples(&holes, &d, &codes, step, k).map_err(to_rust)?;
+        return Ok((set, Some(step)));
+    }
+    if u_from.is_some() != u_to.is_some() {
+        return Err(invalid("give from_ and to together"));
+    }
+    let (from, to, step) = match (u_from, u_to, default_iv) {
+        (Some(f), Some(t), _) => (f, t, a.step),
+        (None, None, Some((f, t))) => (f, t, a.step),
         (None, None, None) => {
             let mut seen: std::collections::HashMap<&str, f64> = Default::default();
             let from: Vec<f64> = holes
@@ -276,13 +381,12 @@ pub fn sequence_set_step(a: SequenceArgs) -> PyResult<(SequenceSet, Option<f64>)
                 })
                 .collect();
             let to: Vec<f64> = from.iter().map(|f| f + 1.0).collect();
-            (
-                SequenceSet::from_intervals(&holes, &from, &to, &codes, k),
-                Some(1.0),
-            )
+            (from, to, Some(1.0))
         }
+        _ => unreachable!(),
     };
-    Ok((set.map_err(to_rust)?, step))
+    let set = SequenceSet::from_intervals(&holes, &from, &to, &codes, k).map_err(to_rust)?;
+    Ok((set, step))
 }
 
 /// Where each step of each sequence came from, so outputs return in input row order.
@@ -321,11 +425,7 @@ pub fn sequences(
     d_expected: Option<usize>,
 ) -> PyResult<(Vec<Sequence>, RowMap)> {
     let obj_is_proto = crate::protocol::is_protocol(obj)?;
-    let data_is_proto = data
-        .filter(|d| !d.is_none())
-        .map(crate::protocol::is_protocol)
-        .transpose()?
-        .unwrap_or(false);
+    let data_is_proto = crate::protocol::is_opt_protocol(data)?;
     let mut proto_holes: Option<Vec<String>> = None;
     let mut proto_cols = None;
     let obj = if obj_is_proto {
@@ -540,9 +640,7 @@ pub fn mask(obj: Option<&Bound<PyAny>>, n: usize) -> PyResult<Option<Vec<bool>>>
     let Some(obj) = obj.filter(|o| !o.is_none()) else {
         return Ok(None);
     };
-    let m: Vec<bool> = asarray(obj, "bool")?
-        .call_method1("reshape", (-1i64,))?
-        .call_method0("tolist")?
+    let m: Vec<bool> = flat_list(obj, "bool")?
         .extract()
         .map_err(|_| invalid("mask must be a boolean array"))?;
     if m.len() != n {

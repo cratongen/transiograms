@@ -1,7 +1,8 @@
+use transiograms_core::numerics::argmax;
 use transiograms_core::{Mat, Result};
 use transiograms_hmm::{Clamp, Sequence};
 
-use crate::forward_backward::{impossible, log_b};
+use crate::forward_backward::{impossible, log_b, log_w};
 use crate::model::{Hsmm, Tables};
 
 /// Best segmentation: `(path, ln P(x, s*))`; smallest `u` and lowest state index on ties.
@@ -26,12 +27,7 @@ pub(crate) fn viterbi_core(tab: &Tables, lb: &Mat) -> Result<(Vec<u32>, f64)> {
                 if e == ninf {
                     break;
                 }
-                let lw = if t == t_len {
-                    tab.log_dd[j][u - 1]
-                } else {
-                    tab.log_d[j][u - 1]
-                };
-                let score = w[(t - u, j)] + lw + e;
+                let score = w[(t - u, j)] + log_w(tab, j, u, t, t_len) + e;
                 if score > v[(t, j)] {
                     v[(t, j)] = score;
                     best_u[t * k + j] = u;
@@ -50,12 +46,7 @@ pub(crate) fn viterbi_core(tab: &Tables, lb: &Mat) -> Result<(Vec<u32>, f64)> {
             }
         }
     }
-    let mut j = 0;
-    for i in 1..k {
-        if v[(t_len, i)] > v[(t_len, j)] {
-            j = i;
-        }
-    }
+    let mut j = argmax((0..k).map(|i| v[(t_len, i)]));
     let score = v[(t_len, j)];
     if score == ninf {
         return impossible(None, t_len - 1);
@@ -64,9 +55,7 @@ pub(crate) fn viterbi_core(tab: &Tables, lb: &Mat) -> Result<(Vec<u32>, f64)> {
     let mut t = t_len;
     loop {
         let u = best_u[t * k + j];
-        for p in &mut path[t - u..t] {
-            *p = j as u32;
-        }
+        path[t - u..t].fill(j as u32);
         t -= u;
         if t == 0 {
             break;
@@ -79,7 +68,7 @@ pub(crate) fn viterbi_core(tab: &Tables, lb: &Mat) -> Result<(Vec<u32>, f64)> {
 impl Hsmm {
     pub fn viterbi(&self, seq: &Sequence, clamp: Option<&Clamp>) -> Result<(Vec<u32>, f64)> {
         self.validate()?;
-        let (_, lb) = log_b(&self.emissions, seq, clamp)?;
+        let lb = log_b(&self.emissions, seq, clamp)?;
         viterbi_core(&self.tables(), &lb)
     }
 }

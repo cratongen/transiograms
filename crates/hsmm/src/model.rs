@@ -1,7 +1,12 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use transiograms_core::error::check_non_negative;
+use transiograms_core::matrix::normalise_rows;
+use transiograms_core::numerics::argmax;
 use transiograms_core::rng::tag;
 use transiograms_core::{Mat, Result, Stream, invalid, memory};
+use transiograms_hmm::emission::check_simplex;
+use transiograms_hmm::model::{simplex_dof, validate_emissions};
 use transiograms_hmm::{Clamp, Emission, Family, Hmm, Params, Priors, Sequence};
 
 use crate::duration::{Duration, DurationDist, DurationFamily};
@@ -66,17 +71,6 @@ impl Tables {
     }
 }
 
-fn check_probabilities(v: &[f64], what: &str) -> Result<()> {
-    if v.iter().any(|p| !p.is_finite() || *p < 0.0) {
-        return invalid(format!("{what} must be finite and non-negative"));
-    }
-    let s: f64 = v.iter().sum();
-    if (s - 1.0).abs() > 1e-9 {
-        return invalid(format!("{what} must sum to 1, not {s}"));
-    }
-    Ok(())
-}
-
 /// Per (state, u) the model holds `log_d`, `log_dd`, a raw pmf and duration counts.
 const DURATION_TABLES: usize = 4;
 
@@ -87,12 +81,9 @@ pub(crate) fn check_max_duration(max_duration: &[usize]) -> Result<()> {
     }
     let bytes = max_duration
         .iter()
-        .try_fold(0usize, |acc, &m| acc.checked_add(m))
-        .and_then(|s| s.checked_mul(DURATION_TABLES * size_of::<f64>()));
-    match bytes {
-        Some(b) => memory::check(b as u64, None, "duration tables"),
-        None => invalid("max_duration values overflow usize"),
-    }
+        .try_fold(0u64, |acc, &m| acc.checked_add(m as u64))
+        .and_then(|s| memory::product(&[s, (DURATION_TABLES * size_of::<f64>()) as u64]));
+    memory::check_opt(bytes, None, "duration tables")
 }
 
 impl Hsmm {
@@ -151,30 +142,21 @@ impl Hsmm {
             ));
         }
         check_max_duration(max_duration)?;
-        check_probabilities(start, "start")?;
+        check_simplex(start, "start")?;
         for i in 0..k {
             if transition[(i, i)] != 0.0 {
                 return invalid(format!("transition diagonal must be 0 (row {i})"));
             }
             if k > 1 {
                 let row: Vec<f64> = transition.row(i).iter().copied().collect();
-                check_probabilities(&row, &format!("transition row {i}"))?;
+                check_simplex(&row, &format!("transition row {i}"))?;
             }
         }
         for (j, (d, &m)) in durations.iter().zip(max_duration).enumerate() {
-            if !(d.pseudocount >= 0.0 && d.pseudocount.is_finite()) {
-                return invalid(format!("duration {j} pseudocount must be non-negative"));
-            }
+            check_non_negative(d.pseudocount, &format!("duration {j} pseudocount"))?;
             d.law.validate(m)?;
         }
-        for e in emissions {
-            e.validate()?;
-        }
-        let dim = emissions[0].dim();
-        if emissions.iter().any(|e| e.dim() != dim) {
-            return invalid("every emission must have the same number of channels");
-        }
-        Ok(())
+        validate_emissions(emissions, k)
     }
 
     /// Geometric equivalence: `d_j` geometric with `p = 1 - a_jj`, `p_ij = a_ij / (1 - a_jj)`.
@@ -237,17 +219,9 @@ impl Hsmm {
         let mut trans = Mat::from_fn(k, k, |i, j| if i == j { 0.0 } else { 1.0 });
         let mut first = vec![1.0; k];
         for (n, seq) in data.iter().enumerate() {
-            let (_, lb) = log_b(&hmm.emissions, seq, clamps.map(|c| &c[n]))?;
+            let lb = log_b(&hmm.emissions, seq, clamps.map(|c| &c[n]))?;
             let labels: Vec<usize> = (0..seq.t)
-                .map(|t| {
-                    let mut best = 0;
-                    for j in 1..k {
-                        if lb[(t, j)] > lb[(t, best)] {
-                            best = j;
-                        }
-                    }
-                    best
-                })
+                .map(|t| argmax(lb.row(t).iter().copied()))
                 .collect();
             if labels.is_empty() {
                 continue;
@@ -309,14 +283,7 @@ impl Hsmm {
         }
         let total: f64 = first.iter().sum();
         let start = first.iter().map(|v| v / total).collect();
-        if k > 1 {
-            for i in 0..k {
-                let s: f64 = trans.row(i).sum();
-                for j in 0..k {
-                    trans[(i, j)] /= s;
-                }
-            }
-        }
+        normalise_rows(&mut trans);
         Hsmm::new(
             start,
             trans,
@@ -360,8 +327,7 @@ impl Hsmm {
                         break;
                     }
                     if k > 1 {
-                        let row: Vec<f64> = self.transition.row(s).iter().copied().collect();
-                        s = stream.categorical(&row);
+                        s = stream.categorical_row(&self.transition, s);
                     }
                 }
                 (states, Sequence { t: n, d, x })
@@ -373,23 +339,12 @@ impl Hsmm {
         let k = self.k();
         let mut n = 0;
         if params.start {
-            n += self
-                .start
-                .iter()
-                .filter(|p| **p > 0.0)
-                .count()
-                .saturating_sub(1);
+            n += simplex_dof(self.start.iter().copied());
         }
         if params.transition && k > 2 {
-            for i in 0..k {
-                n += self
-                    .transition
-                    .row(i)
-                    .iter()
-                    .filter(|p| **p > 0.0)
-                    .count()
-                    .saturating_sub(1);
-            }
+            n += (0..k)
+                .map(|i| simplex_dof(self.transition.row(i).iter().copied()))
+                .sum::<usize>();
         }
         if params.duration {
             n += self

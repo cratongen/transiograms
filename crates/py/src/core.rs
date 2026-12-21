@@ -4,10 +4,11 @@ use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray1, PyArray2};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
-use transiograms_core::{Categories, Grid, MISSING};
+use transiograms_core::{Categories, Grid};
 
-use crate::args::{codes, coords, to_rust};
+use crate::args::{codes, codes_i64, flat_list, resolve_points, to_rust};
 use crate::invalid;
+use crate::protocol::{category_entry_dict, common_dict, grid_dict};
 
 pub(crate) fn json<T: serde::Serialize>(v: &T) -> PyResult<String> {
     serde_json::to_string(v).map_err(invalid)
@@ -18,6 +19,7 @@ pub(crate) fn unjson<T: serde::de::DeserializeOwned>(text: &str, what: &str) -> 
 }
 
 /// Equality through JSON, so NaN entries (written as null) compare equal.
+#[allow(dead_code)]
 pub(crate) fn same_json<T: serde::Serialize>(a: &T, b: &T) -> PyResult<bool> {
     Ok(json(a)? == json(b)?)
 }
@@ -42,13 +44,11 @@ fn label(obj: &Bound<PyAny>) -> PyResult<Option<String>> {
 }
 
 fn labels(obj: &Bound<PyAny>) -> PyResult<Vec<Option<String>>> {
-    let list = obj
-        .py()
-        .import("numpy")?
-        .call_method1("asarray", (obj, "object"))?
-        .call_method1("reshape", (-1i64,))?
-        .call_method0("tolist")?;
-    list.cast::<PyList>()?.iter().map(|o| label(&o)).collect()
+    flat_list(obj, "object")?
+        .cast::<PyList>()?
+        .iter()
+        .map(|o| label(&o))
+        .collect()
 }
 
 /// Named categories: a code is the index of its name.
@@ -89,171 +89,131 @@ fn labels(obj: &Bound<PyAny>) -> PyResult<Vec<Option<String>>> {
 #[derive(Clone, PartialEq)]
 pub struct PyCategories(pub Categories);
 
-#[pymethods]
-impl PyCategories {
-    #[new]
-    #[pyo3(signature = (names, *, colors=None))]
-    fn new(names: &Bound<PyAny>, colors: Option<Vec<String>>) -> PyResult<Self> {
-        if colors.is_none() && crate::protocol::is_protocol(names)? {
-            return crate::protocol::categories_from_protocol(names).map(Self);
+py_class_impl! {
+    impl PyCategories {
+        #[new]
+        #[pyo3(signature = (names, *, colors=None))]
+        fn new(names: &Bound<PyAny>, colors: Option<Vec<String>>) -> PyResult<Self> {
+            if colors.is_none() && crate::protocol::is_protocol(names)? {
+                return crate::protocol::categories_from_protocol(names).map(Self);
+            }
+            let names: Vec<String> = names.extract()?;
+            Categories::new(names, colors).map(Self).map_err(to_rust)
         }
-        let names: Vec<String> = names.extract()?;
-        Categories::new(names, colors).map(Self).map_err(to_rust)
-    }
 
-    /// Categories from the sorted unique non-missing labels; numeric order when every label is an
-    /// integer.
-    ///
-    /// Parameters
-    /// ----------
-    /// labels : array_like
-    ///     Labels of any type; None and NaN are missing.
-    ///
-    /// Returns
-    /// -------
-    /// Categories
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When there is no non-missing label.
-    #[staticmethod]
-    pub fn from_labels(labels: &Bound<PyAny>) -> PyResult<Self> {
-        let l = self::labels(labels)?;
-        Categories::from_labels(l.iter().map(Option::as_deref))
-            .map(Self)
-            .map_err(to_rust)
-    }
+        /// Categories from the sorted unique non-missing labels; numeric order when every label is an
+        /// integer.
+        ///
+        /// Parameters
+        /// ----------
+        /// labels : array_like
+        ///     Labels of any type; None and NaN are missing.
+        ///
+        /// Returns
+        /// -------
+        /// Categories
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When there is no non-missing label.
+        #[staticmethod]
+        pub fn from_labels(labels: &Bound<PyAny>) -> PyResult<Self> {
+            let l = self::labels(labels)?;
+            Categories::from_labels(l.iter().map(Option::as_deref))
+                .map(Self)
+                .map_err(to_rust)
+        }
 
-    /// Category names in code order.
-    #[getter]
-    fn names(&self) -> Vec<String> {
-        self.0.names.clone()
-    }
+        /// Codes of ``labels``.
+        ///
+        /// Parameters
+        /// ----------
+        /// labels : array_like
+        ///     Category names; None and NaN are missing.
+        ///
+        /// Returns
+        /// -------
+        /// numpy.ndarray
+        ///     int64 codes, -1 for missing.
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When a label is not one of the names.
+        fn encode<'py>(
+            &self,
+            py: Python<'py>,
+            labels: &Bound<'py, PyAny>,
+        ) -> PyResult<Bound<'py, PyArray1<i64>>> {
+            let l = self::labels(labels)?;
+            let c = self
+                .0
+                .encode(l.iter().map(Option::as_deref))
+                .map_err(to_rust)?;
+            Ok(codes_i64(py, &c))
+        }
 
-    /// One matplotlib color per category, or None.
-    #[getter]
-    fn colors(&self) -> Option<Vec<String>> {
-        self.0.colors.clone()
-    }
+        /// Names of ``codes``.
+        ///
+        /// Parameters
+        /// ----------
+        /// codes : array_like
+        ///     Codes ``0..k-1``, -1 or NaN for missing.
+        ///
+        /// Returns
+        /// -------
+        /// numpy.ndarray
+        ///     Object array of names, None for missing.
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When a code is not ``-1`` or in ``0..k-1``.
+        fn decode<'py>(
+            &self,
+            py: Python<'py>,
+            codes: &Bound<'py, PyAny>,
+        ) -> PyResult<Bound<'py, PyAny>> {
+            let codes = self::codes(codes, "codes")?;
+            transiograms_core::codes::check_codes(&codes, self.0.len()).map_err(to_rust)?;
+            let names: Vec<Option<&str>> = codes.iter().map(|&c| self.0.name(c)).collect();
+            py.import("numpy")?.call_method1("array", (names, "object"))
+        }
 
-    /// Codes of ``labels``.
-    ///
-    /// Parameters
-    /// ----------
-    /// labels : array_like
-    ///     Category names; None and NaN are missing.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     int64 codes, -1 for missing.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When a label is not one of the names.
-    fn encode<'py>(
-        &self,
-        py: Python<'py>,
-        labels: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyArray1<i64>>> {
-        let l = self::labels(labels)?;
-        let codes = self
-            .0
-            .encode(l.iter().map(Option::as_deref))
-            .map_err(to_rust)?;
-        Ok(PyArray1::from_vec(
-            py,
-            codes
-                .into_iter()
-                .map(|c| if c == MISSING { -1 } else { c as i64 })
-                .collect(),
-        ))
-    }
+        fn __len__(&self) -> usize {
+            self.0.len()
+        }
 
-    /// Names of ``codes``.
-    ///
-    /// Parameters
-    /// ----------
-    /// codes : array_like
-    ///     Codes ``0..k-1``, -1 or NaN for missing.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     Object array of names, None for missing.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When a code is not ``-1`` or in ``0..k-1``.
-    fn decode<'py>(
-        &self,
-        py: Python<'py>,
-        codes: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let codes = self::codes(codes, "codes")?;
-        transiograms_core::codes::check_codes(&codes, self.0.len()).map_err(to_rust)?;
-        let names: Vec<Option<&str>> = codes.iter().map(|&c| self.0.name(c)).collect();
-        py.import("numpy")?.call_method1("array", (names, "object"))
-    }
+        fn __repr__(&self) -> String {
+            format!("Categories({:?})", self.0.names)
+        }
 
-    fn __len__(&self) -> usize {
-        self.0.len()
+        /// Protocol v1 dictionary of this category table (``kind="categories"``).
+        ///
+        /// Returns
+        /// -------
+        /// dict
+        fn __minetypes__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            let d = common_dict(py, "categories", None, None, None, None)?;
+            let entry = category_entry_dict(py, &self.0.names, self.0.colors.as_deref())?;
+            d.update(entry.as_mapping())?;
+            Ok(d)
+        }
     }
-
-    /// JSON text of this object; ``Categories.from_json`` reads it back.
-    ///
-    /// Returns
-    /// -------
-    /// str
-    fn to_json(&self) -> PyResult<String> {
-        json(&self.0)
+    getters {
+        /// Category names in code order.
+        names(self) -> Vec<String> => self.0.names.clone();
+        /// One matplotlib color per category, or None.
+        colors(self) -> Option<Vec<String>> => self.0.colors.clone();
     }
-
-    /// Categories from the text written by ``to_json``.
-    ///
-    /// Parameters
-    /// ----------
-    /// text : str
-    ///
-    /// Returns
-    /// -------
-    /// Categories
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``text`` is not Categories JSON or describes an invalid Categories.
-    #[staticmethod]
-    fn from_json(text: &str) -> PyResult<Self> {
-        let c: Categories = unjson(text, "Categories")?;
-        Categories::new(c.names, c.colors)
-            .map(Self)
-            .map_err(to_rust)
-    }
-
-    fn __repr__(&self) -> String {
-        format!("Categories({:?})", self.0.names)
-    }
-
-    /// Protocol v1 dictionary of this category table (``kind="categories"``).
-    ///
-    /// Returns
-    /// -------
-    /// dict
-    fn __minetypes__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = crate::protocol::category_entry_dict(py, &self.0.names, self.0.colors.as_deref())?;
-        d.set_item("protocol", 1)?;
-        d.set_item("kind", "categories")?;
-        d.set_item("columns", PyDict::new(py))?;
-        d.set_item("units", PyDict::new(py))?;
-        d.set_item("categories", PyDict::new(py))?;
-        d.set_item("crs", py.None())?;
-        d.set_item("length_unit", py.None())?;
-        Ok(d)
-    }
+    json: custom(
+        |s| json(&s.0),
+        |text| {
+            let c: Categories = unjson(text, "Categories")?;
+            Categories::new(c.names, c.colors).map(Self).map_err(to_rust)
+        }
+    )
 }
 
 /// Axis-aligned grid, cells x fastest, then y, then z.
@@ -289,200 +249,126 @@ impl PyCategories {
 #[derive(Clone, PartialEq)]
 pub struct PyGrid(pub Grid);
 
-#[pymethods]
-impl PyGrid {
-    #[new]
-    #[pyo3(signature = (origin, size=None, count=None))]
-    fn new(
-        origin: &Bound<PyAny>,
-        size: Option<[f64; 3]>,
-        count: Option<[usize; 3]>,
-    ) -> PyResult<Self> {
-        if size.is_none() && count.is_none() && crate::protocol::is_protocol(origin)? {
-            let (grid, mask, _, _, _, _) = crate::protocol::resolve_grid_target(origin)?;
-            if mask.is_some() {
-                return Err(invalid(
-                    "masked block_model cannot be converted to a plain Grid",
-                ));
+py_class_impl! {
+    impl PyGrid {
+        #[new]
+        #[pyo3(signature = (origin, size=None, count=None))]
+        fn new(
+            origin: &Bound<PyAny>,
+            size: Option<[f64; 3]>,
+            count: Option<[usize; 3]>,
+        ) -> PyResult<Self> {
+            if size.is_none() && count.is_none() && crate::protocol::is_protocol(origin)? {
+                let (grid, mask, _, _, _, _) = crate::protocol::resolve_grid_target(origin)?;
+                if mask.is_some() {
+                    return Err(invalid(
+                        "masked block_model cannot be converted to a plain Grid",
+                    ));
+                }
+                return Ok(Self(grid));
             }
-            return Ok(Self(grid));
-        }
-        let origin: [f64; 3] = origin.extract()?;
-        let Some(size) = size else {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "Grid() missing required positional arguments: 'size' and 'count'",
-            ));
-        };
-        let Some(count) = count else {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "Grid() missing required positional argument: 'count'",
-            ));
-        };
-        Grid::new(origin, size, count).map(Self).map_err(to_rust)
-    }
-
-    /// Corner of the first cell ``(x, y, z)``.
-    #[getter]
-    fn origin(&self) -> (f64, f64, f64) {
-        let o = self.0.origin;
-        (o[0], o[1], o[2])
-    }
-
-    /// Cell size along x, y and z.
-    #[getter]
-    fn size(&self) -> (f64, f64, f64) {
-        let s = self.0.size;
-        (s[0], s[1], s[2])
-    }
-
-    /// Number of cells along x, y and z.
-    #[getter]
-    fn count(&self) -> (usize, usize, usize) {
-        let c = self.0.count;
-        (c[0], c[1], c[2])
-    }
-
-    /// Total number of cells.
-    #[getter]
-    fn n_cells(&self) -> usize {
-        self.0.n_cells()
-    }
-
-    /// `(nz, ny, nx)`, so `values.reshape(grid.shape)` indexes `[k, j, i]`.
-    #[getter]
-    fn shape(&self) -> (usize, usize, usize) {
-        let c = self.0.count;
-        (c[2], c[1], c[0])
-    }
-
-    /// Cell centroids, shape ``(n_cells, 3)``, in cell order. Raises InvalidInput before
-    /// allocating more than the available memory.
-    #[getter]
-    fn coords<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let n = self.0.n_cells();
-        let need = (n as u64).saturating_mul(24);
-        transiograms_core::memory::check(need, None, "Grid.coords").map_err(to_rust)?;
-        let flat: Vec<f64> = (0..n).flat_map(|i| self.0.centroid(i)).collect();
-        Ok(Array2::from_shape_vec((n, 3), flat)
-            .unwrap()
-            .into_pyarray(py))
-    }
-
-    /// Snap point data to cells.
-    ///
-    /// Points outside the grid or mask and missing codes are skipped; several points in a cell keep
-    /// the one nearest to the centroid, ties to the first.
-    ///
-    /// Parameters
-    /// ----------
-    /// coords : array_like
-    ///     ``(n, 3)`` point coordinates.
-    /// codes : array_like
-    ///     ``(n,)`` category codes, -1 or NaN for missing.
-    /// mask : sequence of bool, optional
-    ///     ``(n_cells,)`` active cells.
-    ///
-    /// Returns
-    /// -------
-    /// cells : numpy.ndarray
-    ///     uint64 cell indices, ascending.
-    /// codes : numpy.ndarray
-    ///     int64 code of each snapped cell.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``coords`` is not ``(n, 3)``, the lengths differ or ``mask`` has another length.
-    #[pyo3(signature = (coords, codes=None, *, mask=None))]
-    fn snap<'py>(
-        &self,
-        py: Python<'py>,
-        coords: &Bound<'py, PyAny>,
-        codes: Option<&Bound<'py, PyAny>>,
-        mask: Option<Vec<bool>>,
-    ) -> PyResult<(Bound<'py, PyArray1<u64>>, Bound<'py, PyArray1<i64>>)> {
-        let (xyz, codes) = if crate::protocol::is_protocol(coords)? {
-            let pts = crate::protocol::points_from_protocol(coords, codes, None, None, None)?;
-            (pts.coords, pts.codes)
-        } else {
-            let Some(codes) = codes else {
+            let origin: [f64; 3] = origin.extract()?;
+            let Some(size) = size else {
                 return Err(pyo3::exceptions::PyTypeError::new_err(
-                    "snap() missing 1 required positional argument: 'codes'",
+                    "Grid() missing required positional arguments: 'size' and 'count'",
                 ));
             };
-            (
-                self::coords(coords, "coords")?,
-                self::codes(codes, "codes")?,
+            let Some(count) = count else {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "Grid() missing required positional argument: 'count'",
+                ));
+            };
+            Grid::new(origin, size, count).map(Self).map_err(to_rust)
+        }
+
+        /// Snap point data to cells.
+        ///
+        /// Points outside the grid or mask and missing codes are skipped; several points in a cell keep
+        /// the one nearest to the centroid, ties to the first.
+        ///
+        /// Parameters
+        /// ----------
+        /// coords : array_like
+        ///     ``(n, 3)`` point coordinates.
+        /// codes : array_like
+        ///     ``(n,)`` category codes, -1 or NaN for missing.
+        /// mask : sequence of bool, optional
+        ///     ``(n_cells,)`` active cells.
+        ///
+        /// Returns
+        /// -------
+        /// cells : numpy.ndarray
+        ///     uint64 cell indices, ascending.
+        /// codes : numpy.ndarray
+        ///     int64 code of each snapped cell.
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When ``coords`` is not ``(n, 3)``, the lengths differ or ``mask`` has another length.
+        #[pyo3(signature = (coords, codes=None, *, mask=None))]
+        fn snap<'py>(
+            &self,
+            py: Python<'py>,
+            coords: &Bound<'py, PyAny>,
+            codes: Option<&Bound<'py, PyAny>>,
+            mask: Option<Vec<bool>>,
+        ) -> PyResult<(Bound<'py, PyArray1<u64>>, Bound<'py, PyArray1<i64>>)> {
+            let pts = resolve_points(coords, codes, None, None, None, false)?;
+            let s = self
+                .0
+                .snap(&pts.coords, &pts.codes, mask.as_deref())
+                .map_err(to_rust)?;
+            Ok((
+                PyArray1::from_vec(py, s.cells.into_iter().map(|c| c as u64).collect()),
+                codes_i64(py, &s.codes),
+            ))
+        }
+
+        fn __repr__(&self) -> String {
+            format!(
+                "Grid(origin={:?}, size={:?}, count={:?})",
+                self.0.origin, self.0.size, self.0.count
             )
+        }
+
+        /// Protocol v1 dictionary of this grid (``kind="grid"``).
+        ///
+        /// Returns
+        /// -------
+        /// dict
+        fn __minetypes__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            grid_dict(py, &self.0, None, None, None, None)
+        }
+    }
+    getters {
+        /// Corner of the first cell ``(x, y, z)``.
+        origin(self) -> (f64, f64, f64) => self.0.origin.into();
+        /// Cell size along x, y and z.
+        size(self) -> (f64, f64, f64) => self.0.size.into();
+        /// Number of cells along x, y and z.
+        count(self) -> (usize, usize, usize) => self.0.count.into();
+        /// Total number of cells.
+        n_cells(self) -> usize => self.0.n_cells();
+        /// `(nz, ny, nx)`, so `values.reshape(grid.shape)` indexes `[k, j, i]`.
+        shape(self) -> (usize, usize, usize) => (self.0.count[2], self.0.count[1], self.0.count[0]);
+        /// Cell centroids, shape ``(n_cells, 3)``, in cell order. Raises InvalidInput before
+        /// allocating more than the available memory.
+        coords(self, py) -> PyResult<Bound<'py, PyArray2<f64>>> => {
+            let n = self.0.n_cells();
+            transiograms_core::memory::check((n as u64).saturating_mul(24), None, "Grid.coords")
+                .map_err(to_rust)?;
+            let flat: Vec<f64> = (0..n).flat_map(|i| self.0.centroid(i)).collect();
+            Ok(Array2::from_shape_vec((n, 3), flat).unwrap().into_pyarray(py))
         };
-        let s = self
-            .0
-            .snap(&xyz, &codes, mask.as_deref())
-            .map_err(to_rust)?;
-        Ok((
-            PyArray1::from_vec(py, s.cells.into_iter().map(|c| c as u64).collect()),
-            PyArray1::from_vec(py, s.codes.into_iter().map(|c| c as i64).collect()),
-        ))
     }
-
-    /// JSON text of this object; ``Grid.from_json`` reads it back.
-    ///
-    /// Returns
-    /// -------
-    /// str
-    fn to_json(&self) -> PyResult<String> {
-        json(&self.0)
-    }
-
-    /// Grid from the text written by ``to_json``.
-    ///
-    /// Parameters
-    /// ----------
-    /// text : str
-    ///
-    /// Returns
-    /// -------
-    /// Grid
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``text`` is not Grid JSON or describes an invalid Grid.
-    #[staticmethod]
-    fn from_json(text: &str) -> PyResult<Self> {
-        let g: Grid = unjson(text, "Grid")?;
-        Grid::new(g.origin, g.size, g.count)
-            .map(Self)
-            .map_err(to_rust)
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "Grid(origin={:?}, size={:?}, count={:?})",
-            self.0.origin, self.0.size, self.0.count
-        )
-    }
-
-    /// Protocol v1 dictionary of this grid (``kind="grid"``).
-    ///
-    /// Returns
-    /// -------
-    /// dict
-    fn __minetypes__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        d.set_item("protocol", 1)?;
-        d.set_item("kind", "grid")?;
-        d.set_item("origin", self.origin())?;
-        d.set_item("size", self.size())?;
-        d.set_item("count", self.count())?;
-        d.set_item("rotation", (0.0, 0.0, 0.0))?;
-        d.set_item("columns", PyDict::new(py))?;
-        d.set_item("units", PyDict::new(py))?;
-        d.set_item("categories", PyDict::new(py))?;
-        d.set_item("crs", py.None())?;
-        d.set_item("length_unit", py.None())?;
-        Ok(d)
-    }
+    json: custom(
+        |s| json(&s.0),
+        |text| {
+            let g: Grid = unjson(text, "Grid")?;
+            Grid::new(g.origin, g.size, g.count).map(Self).map_err(to_rust)
+        }
+    )
 }
 
 pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
@@ -510,17 +396,9 @@ fn _sequence_runs<'py>(
     direction: &str,
 ) -> PyResult<Vec<(usize, Vec<usize>, Vec<u32>)>> {
     let dir = crate::args::direction(direction)?;
-    let set = crate::args::sequence_set(crate::args::SequenceArgs {
-        codes,
-        holes,
-        from_,
-        to,
-        depth,
-        step,
-        gap,
-        categories,
-        data,
-    })?;
+    let set = crate::args::sequence_set(seq_args!(
+        codes, holes, from_, to, depth, step, gap, categories, data
+    ))?;
     Ok(set
         .runs(dir, gap)
         .into_iter()

@@ -117,7 +117,12 @@ impl Stream {
 
     /// Inverse CDF over unnormalised non-negative weights, linear scan from index 0.
     pub fn categorical(&mut self, weights: &[f64]) -> usize {
-        let total: f64 = weights.iter().sum();
+        self.categorical_iter(weights.iter().copied())
+    }
+
+    /// Allocation-free categorical draw over a cloneable iterator of weights.
+    pub fn categorical_iter(&mut self, weights: impl Iterator<Item = f64> + Clone) -> usize {
+        let total: f64 = weights.clone().sum();
         assert!(
             total.is_finite() && total > 0.0,
             "categorical weights must have a finite positive sum"
@@ -125,7 +130,7 @@ impl Stream {
         let target = self.uniform() * total;
         let mut cumulative = 0.0;
         let mut last = 0;
-        for (i, &w) in weights.iter().enumerate() {
+        for (i, w) in weights.enumerate() {
             if w <= 0.0 {
                 continue;
             }
@@ -136,6 +141,11 @@ impl Stream {
             }
         }
         last
+    }
+
+    /// Categorical draw from row `i` of a matrix without allocating.
+    pub fn categorical_row(&mut self, m: &crate::Mat, i: usize) -> usize {
+        self.categorical_iter(m.row(i).iter().copied())
     }
 
     /// Fisher-Yates from the end.

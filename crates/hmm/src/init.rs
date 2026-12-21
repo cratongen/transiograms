@@ -1,8 +1,10 @@
-use transiograms_core::{Mat, Result, Stream, invalid};
+use transiograms_core::matrix::normalise_rows;
+use transiograms_core::numerics::argmax;
+use transiograms_core::{Error, Mat, Result, Stream, invalid};
 
+use crate::em::ensure_pd;
 use crate::emission::{
     Categorical, CovarianceType, Density, Emission, Family, Gaussian, GaussianMixture, Poisson,
-    chol_logdet,
 };
 use crate::model::{Hmm, Priors};
 use crate::sequence::{Clamp, Sequence, check_sequence, pooled_moments};
@@ -117,11 +119,38 @@ pub(crate) fn label_counts(
     }
     let s: f64 = start.iter().sum();
     start.iter_mut().for_each(|p| *p /= s);
-    for i in 0..k {
-        let s = trans.row(i).sum();
-        trans.row_mut(i).iter_mut().for_each(|p| *p /= s);
-    }
+    normalise_rows(&mut trans);
     (start, trans)
+}
+
+fn collect_rows(
+    data: &[Sequence],
+    clamps: Option<&[Clamp]>,
+    impute: Option<&[f64]>,
+) -> (Vec<Vec<f64>>, Vec<Option<usize>>) {
+    let mut rows = Vec::new();
+    let mut fixed = Vec::new();
+    for (n, seq) in data.iter().enumerate() {
+        for t in 0..seq.t {
+            let r = seq.row(t);
+            let keep = match impute {
+                None => r.iter().all(|x| !x.is_nan()),
+                Some(_) => r.iter().any(|x| !x.is_nan()),
+            };
+            if keep {
+                rows.push(match impute {
+                    None => r.to_vec(),
+                    Some(m) => r
+                        .iter()
+                        .enumerate()
+                        .map(|(c, &x)| if x.is_nan() { m[c] } else { x })
+                        .collect(),
+                });
+                fixed.push(clamp_label(clamps, n, t));
+            }
+        }
+    }
+    (rows, fixed)
 }
 
 pub(crate) fn initial_emissions(
@@ -164,33 +193,10 @@ pub(crate) fn initial_emissions(
     }
 
     let d = data[0].d;
-    let mut rows: Vec<Vec<f64>> = Vec::new();
-    let mut fixed: Vec<Option<usize>> = Vec::new();
-    for (n, seq) in data.iter().enumerate() {
-        for t in 0..seq.t {
-            if seq.row(t).iter().all(|x| !x.is_nan()) {
-                rows.push(seq.row(t).to_vec());
-                fixed.push(clamp_label(clamps, n, t));
-            }
-        }
-    }
+    let (mut rows, mut fixed) = collect_rows(data, clamps, None);
     if rows.len() < k {
         let (mean, _) = pooled_moments(data);
-        rows.clear();
-        fixed.clear();
-        for (n, seq) in data.iter().enumerate() {
-            for t in 0..seq.t {
-                let r = seq.row(t);
-                if r.iter().any(|x| !x.is_nan()) {
-                    rows.push(
-                        (0..d)
-                            .map(|c| if r[c].is_nan() { mean[c] } else { r[c] })
-                            .collect(),
-                    );
-                    fixed.push(clamp_label(clamps, n, t));
-                }
-            }
-        }
+        (rows, fixed) = collect_rows(data, clamps, Some(&mean));
     }
     if rows.len() < k {
         return invalid(format!(
@@ -275,15 +281,15 @@ pub(crate) fn initial_emissions(
     Ok(out)
 }
 
+fn mean_of(d: usize, idx: &[usize], get: impl Fn(usize, usize) -> f64) -> Vec<f64> {
+    let n = idx.len().max(1) as f64;
+    (0..d)
+        .map(|c| idx.iter().map(|&i| get(i, c)).sum::<f64>() / n)
+        .collect()
+}
+
 fn col_mean(rows: &[Vec<f64>], idx: &[usize]) -> Vec<f64> {
-    let d = rows[0].len();
-    let mut m = vec![0.0; d];
-    for (n, &i) in idx.iter().enumerate() {
-        for c in 0..d {
-            m[c] += (rows[i][c] - m[c]) / (n + 1) as f64;
-        }
-    }
-    m
+    mean_of(rows[0].len(), idx, |i, c| rows[i][c])
 }
 
 /// `(C + Psi) / (n + 1)` with the prior, `C / n` without.
@@ -340,15 +346,11 @@ fn gaussian_from(
         scatter_cov(rows, members, eps, v)
     };
     let mut cov = shape_cov(cov, ct);
-    if chol_logdet(&cov).is_none() {
-        let jitter = 1e-10 * cov.trace() / d as f64;
-        for c in 0..d {
-            cov[(c, c)] += jitter;
-        }
-        if jitter <= 0.0 || chol_logdet(&cov).is_none() {
-            return invalid("cannot initialise a covariance: the data have no spread");
-        }
-    }
+    ensure_pd(
+        &mut cov,
+        Error::InvalidInput,
+        "cannot initialise a covariance: the data have no spread",
+    )?;
     Ok(Gaussian {
         mean: col_mean(rows, members),
         covariance: cov,
@@ -377,15 +379,11 @@ pub(crate) fn kmeans_fixed(
 ) -> Vec<usize> {
     let (n, d) = points.shape();
     assert!(k >= 1 && n >= k, "kmeans needs 1 <= k <= number of points");
-    let mean_of = |idx: &[usize]| -> Vec<f64> {
-        (0..d)
-            .map(|a| idx.iter().map(|&i| points[(i, a)]).sum::<f64>() / idx.len() as f64)
-            .collect()
-    };
+    let pt_mean = |idx: &[usize]| mean_of(d, idx, |i, a| points[(i, a)]);
     let mut centers: Vec<Option<Vec<f64>>> = (0..k)
         .map(|j| {
             let idx: Vec<usize> = (0..n).filter(|&i| fixed[i] == Some(j)).collect();
-            (!idx.is_empty()).then(|| mean_of(&idx))
+            (!idx.is_empty()).then(|| pt_mean(&idx))
         })
         .collect();
     for j in 0..k {
@@ -417,18 +415,7 @@ pub(crate) fn kmeans_fixed(
     for _ in 0..300 {
         let new: Vec<usize> = (0..n)
             .map(|i| {
-                fixed[i].unwrap_or_else(|| {
-                    let mut arg = 0;
-                    let mut best = dist2(points, i, &centers[0]);
-                    for (j, c) in centers.iter().enumerate().skip(1) {
-                        let v = dist2(points, i, c);
-                        if v < best {
-                            best = v;
-                            arg = j;
-                        }
-                    }
-                    arg
-                })
+                fixed[i].unwrap_or_else(|| argmax(centers.iter().map(|c| -dist2(points, i, c))))
             })
             .collect();
         if new == assign {
@@ -438,22 +425,21 @@ pub(crate) fn kmeans_fixed(
         for j in 0..k {
             let idx: Vec<usize> = (0..n).filter(|&i| assign[i] == j).collect();
             if !idx.is_empty() {
-                centers[j] = mean_of(&idx);
+                centers[j] = pt_mean(&idx);
                 continue;
             }
-            let mut far = None;
-            let mut best = -1.0;
-            for i in 0..n {
-                if fixed[i].is_some() {
-                    continue;
-                }
-                let v = dist2(points, i, &centers[assign[i]]);
-                if v > best {
-                    best = v;
-                    far = Some(i);
-                }
-            }
-            if let Some(i) = far {
+            let far = (0..n).filter(|&i| fixed[i].is_none()).fold(
+                None,
+                |best: Option<(usize, f64)>, i| {
+                    let v = dist2(points, i, &centers[assign[i]]);
+                    if best.is_none_or(|(_, b)| v > b) {
+                        Some((i, v))
+                    } else {
+                        best
+                    }
+                },
+            );
+            if let Some((i, _)) = far {
                 assign[i] = j;
                 centers[j] = points.row(i).iter().copied().collect();
             }

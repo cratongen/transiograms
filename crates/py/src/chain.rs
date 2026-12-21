@@ -11,20 +11,18 @@ use transiograms_chain::{
 use transiograms_core::{Code, Direction, EmptyRow, RateMatrix, SequenceSet, TransitionMatrix};
 
 use crate::args::{
-    SequenceArgs, codes, direction, floats, hole_ids, mat, mat2, scalar_or_floats,
-    sequence_set_step, to_rust, vec1,
+    codes, direction, floats, hole_ids, mat, mat2, opt_floats, opt_map, opt_mat, parse_enum,
+    scalar_or_floats, sequence_set_step, to_rust, try_stack_mats, vec1, vec1_i64,
 };
-use crate::core::{json, same_json, unjson};
+use crate::core::{json, unjson};
 use crate::invalid;
 
 fn method(s: &str) -> PyResult<Method> {
-    match s {
-        "g" => Ok(Method::G),
-        "pearson" => Ok(Method::Pearson),
-        _ => Err(invalid(format!(
-            "method must be \"g\" or \"pearson\", not {s:?}"
-        ))),
-    }
+    parse_enum(
+        s,
+        "method",
+        &[("g", Method::G), ("pearson", Method::Pearson)],
+    )
 }
 
 fn direction_name(d: Direction) -> &'static str {
@@ -34,13 +32,8 @@ fn direction_name(d: Direction) -> &'static str {
     }
 }
 
-fn kind_name(k: &str) -> PyResult<&str> {
-    match k {
-        "embedded" | "fixed" => Ok(k),
-        _ => Err(invalid(format!(
-            "kind must be \"embedded\" or \"fixed\", not {k:?}"
-        ))),
-    }
+fn kind_name(k: &str) -> PyResult<&'static str> {
+    parse_enum(k, "kind", &[("embedded", "embedded"), ("fixed", "fixed")])
 }
 
 /// `kind` with its step: the chain's own `step`, else the sampling step of the data.
@@ -91,75 +84,32 @@ fn kind_of(kind: &str, step: Option<f64>, sampled: Option<f64>) -> PyResult<Kind
 #[derive(Clone, PartialEq)]
 pub struct PyTestResult(pub TestResult);
 
-#[pymethods]
-impl PyTestResult {
-    /// "independence", "order 2 vs 1", "symmetry", "homogeneity" or "exponential".
-    #[getter]
-    fn name(&self) -> &str {
-        &self.0.name
+py_class_impl! {
+    impl PyTestResult {
+        fn __repr__(&self) -> String {
+            format!(
+                "TestResult(name={:?}, method={:?}, statistic={:.6}, df={}, p_value={:.4e})",
+                self.0.name, self.0.method, self.0.statistic, self.0.df, self.0.p_value
+            )
+        }
     }
-    /// "g", "pearson", "bowker" or "ks".
-    #[getter]
-    fn method(&self) -> &str {
-        &self.0.method
+    getters {
+        /// "independence", "order 2 vs 1", "symmetry", "homogeneity" or "exponential".
+        name(self) -> &str => &self.0.name;
+        /// "g", "pearson", "bowker" or "ks".
+        method(self) -> &str => &self.0.method;
+        /// Test statistic.
+        statistic(self) -> f64 => self.0.statistic;
+        /// Degrees of freedom; 0 for "ks".
+        df(self) -> usize => self.0.df;
+        /// p-value of ``statistic`` under the null hypothesis.
+        p_value(self) -> f64 => self.0.p_value;
+        /// Expected counts under the null hypothesis for a tabular test, else None.
+        expected(self, py) -> Option<Bound<'py, PyArray2<f64>>> => self.0.expected.as_ref().map(|m| mat2(py, m));
+        /// Fraction of allowed cells whose expected count is below 5.
+        small_expected(self) -> f64 => self.0.small_expected;
     }
-    /// Test statistic.
-    #[getter]
-    fn statistic(&self) -> f64 {
-        self.0.statistic
-    }
-    /// Degrees of freedom; 0 for "ks".
-    #[getter]
-    fn df(&self) -> usize {
-        self.0.df
-    }
-    /// p-value of ``statistic`` under the null hypothesis.
-    #[getter]
-    fn p_value(&self) -> f64 {
-        self.0.p_value
-    }
-    /// Expected counts under the null hypothesis for a tabular test, else None.
-    #[getter]
-    fn expected<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray2<f64>>> {
-        self.0.expected.as_ref().map(|m| mat2(py, m))
-    }
-    /// Fraction of allowed cells whose expected count is below 5.
-    #[getter]
-    fn small_expected(&self) -> f64 {
-        self.0.small_expected
-    }
-    /// JSON text of this object; ``TestResult.from_json`` reads it back.
-    ///
-    /// Returns
-    /// -------
-    /// str
-    fn to_json(&self) -> PyResult<String> {
-        json(&self.0)
-    }
-    /// TestResult from the text written by ``to_json``.
-    ///
-    /// Parameters
-    /// ----------
-    /// text : str
-    ///
-    /// Returns
-    /// -------
-    /// TestResult
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``text`` is not TestResult JSON or describes an invalid TestResult.
-    #[staticmethod]
-    fn from_json(text: &str) -> PyResult<Self> {
-        unjson(text, "TestResult").map(Self)
-    }
-    fn __repr__(&self) -> String {
-        format!(
-            "TestResult(name={:?}, method={:?}, statistic={:.6}, df={}, p_value={:.4e})",
-            self.0.name, self.0.method, self.0.statistic, self.0.df, self.0.p_value
-        )
-    }
+    json: serde(|s| json(&s.0), |t| unjson(t, "TestResult").map(Self))
 }
 
 /// Entropies of a chain, in bits.
@@ -185,80 +135,43 @@ impl PyTestResult {
 #[pyclass(module = "transiograms", name = "Entropy", frozen)]
 pub struct PyEntropy(transiograms_chain::Entropy);
 
-#[pymethods]
-impl PyEntropy {
-    /// ``(k,)`` entropy in bits of what follows each category (row entropy).
-    #[getter]
-    fn post<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        vec1(py, self.0.post.clone())
-    }
-    /// ``(k,)`` entropy in bits of what precedes each category (column entropy).
-    #[getter]
-    fn pre<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        vec1(py, self.0.pre.clone())
-    }
-    /// ``post`` divided by its maximum, in [0, 1].
-    #[getter]
-    fn post_normalized<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        vec1(py, self.0.post_normalized.clone())
-    }
-    /// ``pre`` divided by its maximum, in [0, 1].
-    #[getter]
-    fn pre_normalized<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        vec1(py, self.0.pre_normalized.clone())
-    }
-    /// Entropy rate of the whole chain, in bits.
-    #[getter]
-    fn chain(&self) -> f64 {
-        self.0.chain
-    }
-    /// Largest entropy rate for this number of categories, in bits.
-    #[getter]
-    fn max(&self) -> f64 {
-        self.0.max
-    }
-    /// JSON text of this object; ``Entropy.from_json`` reads it back.
-    ///
-    /// Returns
-    /// -------
-    /// str
-    fn to_json(&self) -> PyResult<String> {
-        json(&self.0)
-    }
-    /// Entropy from the text written by ``to_json``.
-    ///
-    /// Parameters
-    /// ----------
-    /// text : str
-    ///
-    /// Returns
-    /// -------
-    /// Entropy
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``text`` is not Entropy JSON or describes an invalid Entropy.
-    #[staticmethod]
-    fn from_json(text: &str) -> PyResult<Self> {
-        let e: transiograms_chain::Entropy = unjson(text, "Entropy")?;
-        let m = e.post.len();
-        if [&e.pre, &e.post_normalized, &e.pre_normalized]
-            .iter()
-            .any(|v| v.len() != m)
-        {
-            return Err(invalid(format!(
-                "Entropy JSON needs {m} values in pre, post_normalized and pre_normalized, as in post"
-            )));
+py_class_impl! {
+    impl PyEntropy {
+        fn __repr__(&self) -> String {
+            format!("Entropy(chain={}, max={})", self.0.chain, self.0.max)
         }
-        Ok(Self(e))
     }
-    fn __eq__(&self, other: PyRef<Self>) -> PyResult<bool> {
-        same_json(&self.0, &other.0)
+    getters {
+        /// ``(k,)`` entropy in bits of what follows each category (row entropy).
+        post(self, py) -> Bound<'py, PyArray1<f64>> => vec1(py, self.0.post.clone());
+        /// ``(k,)`` entropy in bits of what precedes each category (column entropy).
+        pre(self, py) -> Bound<'py, PyArray1<f64>> => vec1(py, self.0.pre.clone());
+        /// ``post`` divided by its maximum, in [0, 1].
+        post_normalized(self, py) -> Bound<'py, PyArray1<f64>> => vec1(py, self.0.post_normalized.clone());
+        /// ``pre`` divided by its maximum, in [0, 1].
+        pre_normalized(self, py) -> Bound<'py, PyArray1<f64>> => vec1(py, self.0.pre_normalized.clone());
+        /// Entropy rate of the whole chain, in bits.
+        chain(self) -> f64 => self.0.chain;
+        /// Largest entropy rate for this number of categories, in bits.
+        max(self) -> f64 => self.0.max;
     }
-    fn __repr__(&self) -> String {
-        format!("Entropy(chain={}, max={})", self.0.chain, self.0.max)
-    }
+    json: custom(
+        |s| json(&s.0),
+        |text| {
+            let e: transiograms_chain::Entropy = unjson(text, "Entropy")?;
+            let m = e.post.len();
+            if [&e.pre, &e.post_normalized, &e.pre_normalized]
+                .iter()
+                .any(|v| v.len() != m)
+            {
+                return Err(invalid(format!(
+                    "Entropy JSON needs {m} values in pre, post_normalized and pre_normalized, as in post"
+                )));
+            }
+            Ok(Self(e))
+        },
+        eq_json
+    )
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -365,16 +278,16 @@ impl PyMarkovChain {
         hard_to: Option<&Bound<'py, PyAny>>,
         hard_codes: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Hard> {
-        let given = |o: Option<&Bound<'py, PyAny>>| o.filter(|o| !o.is_none()).cloned();
-        match (given(hard_from), given(hard_to), given(hard_codes)) {
+        match (
+            hard_from.filter(|o| !o.is_none()),
+            hard_to.filter(|o| !o.is_none()),
+            hard_codes.filter(|o| !o.is_none()),
+        ) {
             (None, None, None) => Ok(Hard::default()),
             (Some(f), t, Some(c)) => {
-                let from = floats(&f, "hard_from")?;
-                let to = match t {
-                    Some(t) => floats(&t, "hard_to")?,
-                    None => from.clone(),
-                };
-                let codes = codes(&c, "hard_codes")?;
+                let from = floats(f, "hard_from")?;
+                let to = opt_floats(t, "hard_to")?.unwrap_or_else(|| from.clone());
+                let codes = codes(c, "hard_codes")?;
                 if codes.contains(&transiograms_core::MISSING) {
                     return Err(invalid("hard_codes must not be missing"));
                 }
@@ -400,6 +313,32 @@ impl PyMarkovChain {
             .map(Start::Code)
             .map_err(|_| invalid("start must be a code or \"stationary\""))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_simulate<'py>(
+        &self,
+        py: Python<'py>,
+        seed: i128,
+        hard_from: Option<&Bound<'py, PyAny>>,
+        hard_to: Option<&Bound<'py, PyAny>>,
+        hard_codes: Option<&Bound<'py, PyAny>>,
+        start: Option<&Bound<'py, PyAny>>,
+        n: usize,
+        prepare: impl FnOnce(&MarkovChain, Hard) -> PyResult<(Target, Hard)>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let seed = crate::args::seed(seed)?;
+        let c = self.fitted()?;
+        let hard = Self::hard(hard_from, hard_to, hard_codes)?;
+        let start = opt_map(start, Self::start)?.unwrap_or(Start::Stationary);
+        let (target, hard) = prepare(c, hard)?;
+        let out = py
+            .detach(|| c.simulate(target, &hard, start, n, seed))
+            .map_err(to_rust)?;
+        match out {
+            Simulated::Codes(rows) => codes2(py, &rows),
+            Simulated::Beds(beds) => beds_dict(py, &beds),
+        }
+    }
 }
 
 fn codes2<'py>(py: Python<'py>, rows: &[Vec<Code>]) -> PyResult<Bound<'py, PyAny>> {
@@ -409,644 +348,540 @@ fn codes2<'py>(py: Python<'py>, rows: &[Vec<Code>]) -> PyResult<Bound<'py, PyAny
     Ok(PyArray1::from_vec(py, flat).reshape([n, m])?.into_any())
 }
 
-#[pymethods]
-impl PyMarkovChain {
-    #[new]
-    #[pyo3(signature = (kind="embedded", *, direction="up", step=None, self_transitions=false, pseudocount=0.0, on_empty_row="raise"))]
-    fn new(
-        kind: &str,
-        direction: &str,
-        step: Option<f64>,
-        self_transitions: bool,
-        pseudocount: f64,
-        on_empty_row: &str,
-    ) -> PyResult<Self> {
-        let on_empty_row = match on_empty_row {
-            "raise" => EmptyRow::Raise,
-            "uniform" => EmptyRow::Uniform,
-            o => {
-                return Err(invalid(format!(
-                    "on_empty_row must be \"raise\" or \"uniform\", not {o:?}"
-                )));
-            }
-        };
-        Ok(Self {
-            settings: Settings {
-                kind: kind_name(kind)?.to_string(),
-                direction: self::direction(direction)?,
-                step,
-                self_transitions,
-                pseudocount,
+py_class_impl! {
+    impl PyMarkovChain {
+        #[new]
+        #[pyo3(signature = (kind="embedded", *, direction="up", step=None, self_transitions=false, pseudocount=0.0, on_empty_row="raise"))]
+        fn new(
+            kind: &str,
+            direction: &str,
+            step: Option<f64>,
+            self_transitions: bool,
+            pseudocount: f64,
+            on_empty_row: &str,
+        ) -> PyResult<Self> {
+            let on_empty_row = parse_enum(
                 on_empty_row,
-            },
-            chain: None,
-        })
-    }
-
-    /// Fits the chain to categorical sequences.
-    ///
-    /// Parameters
-    /// ----------
-    /// codes : array_like or str
-    ///     Category code per row, ``0..k-1``, -1 or NaN for missing.
-    /// holes, from_, to, depth, step, gap, categories, data
-    ///     The shared sequence arguments: per-row hole ids; interval tops and bottoms; or regular
-    ///     sample depths with their ``step``; ``gap`` is the largest gap that keeps a run;
-    ///     ``categories`` gives ``k``; strings name columns of ``data``.
-    ///
-    /// Returns
-    /// -------
-    /// MarkovChain
-    ///     This chain, fitted.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When a code is out of range, the sequence arguments disagree in length, a named
-    ///     column is missing from ``data``, or a category has no transition out and
-    ///     ``on_empty_row="raise"``.
-    #[pyo3(signature = (codes, *, holes=None, from_=None, to=None, depth=None, step=None, gap=1e-6, categories=None, data=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn fit<'py>(
-        mut slf: PyRefMut<'py, Self>,
-        py: Python<'py>,
-        codes: Bound<'py, PyAny>,
-        holes: Option<Bound<'py, PyAny>>,
-        from_: Option<Bound<'py, PyAny>>,
-        to: Option<Bound<'py, PyAny>>,
-        depth: Option<Bound<'py, PyAny>>,
-        step: Option<f64>,
-        gap: f64,
-        categories: Option<Bound<'py, PyAny>>,
-        data: Option<Bound<'py, PyAny>>,
-    ) -> PyResult<PyRefMut<'py, Self>> {
-        let (seqs, sampled) = sequence_set_step(SequenceArgs {
-            codes,
-            holes,
-            from_,
-            to,
-            depth,
-            step,
-            gap,
-            categories,
-            data,
-        })?;
-        let s = &slf.settings;
-        let opts = FitOptions {
-            kind: kind_of(&s.kind, s.step, sampled)?,
-            direction: s.direction,
-            gap,
-            self_transitions: s.self_transitions,
-            pseudocount: s.pseudocount,
-            on_empty_row: s.on_empty_row,
-        };
-        let chain = py
-            .detach(|| MarkovChain::fit(&seqs, &opts))
-            .map_err(to_rust)?;
-        if let Kind::Fixed { step } = chain.kind {
-            slf.settings.step = Some(step);
+                "on_empty_row",
+                &[("raise", EmptyRow::Raise), ("uniform", EmptyRow::Uniform)],
+            )?;
+            Ok(Self {
+                settings: Settings {
+                    kind: kind_name(kind)?.to_string(),
+                    direction: self::direction(direction)?,
+                    step,
+                    self_transitions,
+                    pseudocount,
+                    on_empty_row,
+                },
+                chain: None,
+            })
         }
-        slf.chain = Some(chain);
-        Ok(slf)
-    }
 
-    /// Chain from a transition matrix.
-    ///
-    /// Parameters
-    /// ----------
-    /// matrix : array_like
-    ///     ``(k, k)`` row-stochastic matrix; zero diagonal for ``kind="embedded"``.
-    /// kind : {"fixed", "embedded"}
-    /// step : float
-    ///     Step of a fixed chain.
-    /// mean_lengths : array_like, optional
-    ///     Embedded only: mean bed length per category, which gives the generator.
-    /// direction : {"up", "down"}
-    ///
-    /// Returns
-    /// -------
-    /// MarkovChain
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``matrix`` is not row-stochastic, an embedded diagonal is not zero, or
-    ///     ``mean_lengths`` has another length or a non-positive entry.
-    #[staticmethod]
-    #[pyo3(signature = (matrix, *, kind="fixed", step=1.0, mean_lengths=None, direction="up"))]
-    fn from_matrix(
-        matrix: &Bound<PyAny>,
-        kind: &str,
-        step: f64,
-        mean_lengths: Option<&Bound<PyAny>>,
-        direction: &str,
-    ) -> PyResult<Self> {
-        let kind = kind_name(kind)?;
-        let p = TransitionMatrix::new(mat(matrix, "matrix")?).map_err(to_rust)?;
-        let l = mean_lengths
-            .filter(|o| !o.is_none())
-            .map(|o| floats(o, "mean_lengths"))
-            .transpose()?;
-        let k = kind_of(kind, Some(step), None)?;
-        let chain =
-            MarkovChain::from_transition(p, k, l, self::direction(direction)?).map_err(to_rust)?;
-        Ok(Self::built(chain, kind, (kind == "fixed").then_some(step)))
-    }
+        /// Fits the chain to categorical sequences.
+        ///
+        /// Parameters
+        /// ----------
+        /// codes : array_like or str
+        ///     Category code per row, ``0..k-1``, -1 or NaN for missing.
+        /// holes, from_, to, depth, step, gap, categories, data
+        ///     The shared sequence arguments: per-row hole ids; interval tops and bottoms; or regular
+        ///     sample depths with their ``step``; ``gap`` is the largest gap that keeps a run;
+        ///     ``categories`` gives ``k``; strings name columns of ``data``.
+        ///
+        /// Returns
+        /// -------
+        /// MarkovChain
+        ///     This chain, fitted.
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When a code is out of range, the sequence arguments disagree in length, a named
+        ///     column is missing from ``data``, or a category has no transition out and
+        ///     ``on_empty_row="raise"``.
+        #[pyo3(signature = (codes, *, holes=None, from_=None, to=None, depth=None, step=None, gap=1e-6, categories=None, data=None))]
+        #[allow(clippy::too_many_arguments)]
+        fn fit<'py>(
+            mut slf: PyRefMut<'py, Self>,
+            py: Python<'py>,
+            codes: Bound<'py, PyAny>,
+            holes: Option<Bound<'py, PyAny>>,
+            from_: Option<Bound<'py, PyAny>>,
+            to: Option<Bound<'py, PyAny>>,
+            depth: Option<Bound<'py, PyAny>>,
+            step: Option<f64>,
+            gap: f64,
+            categories: Option<Bound<'py, PyAny>>,
+            data: Option<Bound<'py, PyAny>>,
+        ) -> PyResult<PyRefMut<'py, Self>> {
+            let (seqs, sampled) = sequence_set_step(seq_args!(
+                codes, holes, from_, to, depth, step, gap, categories, data
+            ))?;
+            let s = &slf.settings;
+            let opts = FitOptions {
+                kind: kind_of(&s.kind, s.step, sampled)?,
+                direction: s.direction,
+                gap,
+                self_transitions: s.self_transitions,
+                pseudocount: s.pseudocount,
+                on_empty_row: s.on_empty_row,
+            };
+            let chain = py
+                .detach(|| MarkovChain::fit(&seqs, &opts))
+                .map_err(to_rust)?;
+            if let Kind::Fixed { step } = chain.kind {
+                slf.settings.step = Some(step);
+            }
+            slf.chain = Some(chain);
+            Ok(slf)
+        }
 
-    /// Continuous-lag chain from a generator (rate) matrix ``Q``.
-    ///
-    /// Parameters
-    /// ----------
-    /// rates : array_like
-    ///     ``(k, k)`` with off-diagonals >= 0 and rows summing to 0.
-    /// direction : {"up", "down"}
-    ///
-    /// Returns
-    /// -------
-    /// MarkovChain
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``rates`` is not a generator matrix.
-    #[staticmethod]
-    #[pyo3(signature = (rates, *, direction="up"))]
-    fn from_rates(rates: &Bound<PyAny>, direction: &str) -> PyResult<Self> {
-        let q = RateMatrix::new(mat(rates, "rates")?).map_err(to_rust)?;
-        let chain = MarkovChain::from_rates(q, self::direction(direction)?).map_err(to_rust)?;
-        Ok(Self::built(chain, "embedded", None))
-    }
+        /// Chain from a transition matrix.
+        ///
+        /// Parameters
+        /// ----------
+        /// matrix : array_like
+        ///     ``(k, k)`` row-stochastic matrix; zero diagonal for ``kind="embedded"``.
+        /// kind : {"fixed", "embedded"}
+        /// step : float
+        ///     Step of a fixed chain.
+        /// mean_lengths : array_like, optional
+        ///     Embedded only: mean bed length per category, which gives the generator.
+        /// direction : {"up", "down"}
+        ///
+        /// Returns
+        /// -------
+        /// MarkovChain
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When ``matrix`` is not row-stochastic, an embedded diagonal is not zero, or
+        ///     ``mean_lengths`` has another length or a non-positive entry.
+        #[staticmethod]
+        #[pyo3(signature = (matrix, *, kind="fixed", step=1.0, mean_lengths=None, direction="up"))]
+        fn from_matrix(
+            matrix: &Bound<PyAny>,
+            kind: &str,
+            step: f64,
+            mean_lengths: Option<&Bound<PyAny>>,
+            direction: &str,
+        ) -> PyResult<Self> {
+            let kind = kind_name(kind)?;
+            let p = TransitionMatrix::new(mat(matrix, "matrix")?).map_err(to_rust)?;
+            let l = opt_floats(mean_lengths, "mean_lengths")?;
+            let k = kind_of(kind, Some(step), None)?;
+            let chain =
+                MarkovChain::from_transition(p, k, l, self::direction(direction)?).map_err(to_rust)?;
+            Ok(Self::built(chain, kind, (kind == "fixed").then_some(step)))
+        }
 
-    /// Continuous-lag chain from proportions, mean bed lengths and optional embedded
-    /// juxtapositions (Carle and Fogg).
-    ///
-    /// Parameters
-    /// ----------
-    /// proportions : array_like
-    ///     Volume proportion of each category.
-    /// mean_lengths : array_like
-    ///     Mean bed length of each category.
-    /// embedded : array_like, optional
-    ///     ``(k, k)`` embedded transition probabilities; the background row and column are
-    ///     filled from the others. Without it, the maximum-entropy chain.
-    /// background : int
-    ///     Background category; -1 means the last.
-    /// symmetric : bool
-    ///     Read only the upper triangle of ``embedded`` and fill the rest by symmetry.
-    /// direction : {"up", "down"}
-    ///
-    /// Returns
-    /// -------
-    /// MarkovChain
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the proportions do not sum to 1, a mean length is not positive, or the
-    ///     juxtapositions give no valid generator.
-    #[staticmethod]
-    #[pyo3(
-        signature = (proportions, mean_lengths, embedded=None, *, background=-1, symmetric=false, direction="up"),
-        text_signature = "(proportions, mean_lengths, embedded=None, *, background=-1, symmetric=False, direction='up')"
-    )]
-    fn from_geology(
-        proportions: &Bound<PyAny>,
-        mean_lengths: &Bound<PyAny>,
-        embedded: Option<&Bound<PyAny>>,
-        background: i64,
-        symmetric: bool,
-        direction: &str,
-    ) -> PyResult<Self> {
-        let p = floats(proportions, "proportions")?;
-        let l = floats(mean_lengths, "mean_lengths")?;
-        let e = embedded
-            .filter(|o| !o.is_none())
-            .map(|o| mat(o, "embedded"))
-            .transpose()?;
-        let background = background_index(background, p.len())?;
-        let chain = MarkovChain::from_geology(
-            &p,
-            &l,
-            e.as_ref(),
-            background,
-            symmetric,
-            self::direction(direction)?,
-        )
-        .map_err(to_rust)?;
-        Ok(Self::built(chain, "embedded", None))
-    }
+        /// Continuous-lag chain from a generator (rate) matrix ``Q``.
+        ///
+        /// Parameters
+        /// ----------
+        /// rates : array_like
+        ///     ``(k, k)`` with off-diagonals >= 0 and rows summing to 0.
+        /// direction : {"up", "down"}
+        ///
+        /// Returns
+        /// -------
+        /// MarkovChain
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When ``rates`` is not a generator matrix.
+        #[staticmethod]
+        #[pyo3(signature = (rates, *, direction="up"))]
+        fn from_rates(rates: &Bound<PyAny>, direction: &str) -> PyResult<Self> {
+            let q = RateMatrix::new(mat(rates, "rates")?).map_err(to_rust)?;
+            let chain = MarkovChain::from_rates(q, self::direction(direction)?).map_err(to_rust)?;
+            Ok(Self::built(chain, "embedded", None))
+        }
 
-    /// "embedded", "fixed" or "continuous" (built from rates or geology).
-    #[getter]
-    fn kind(&self) -> &str {
-        match self.chain.as_ref().map(|c| c.kind) {
+        /// Continuous-lag chain from proportions, mean bed lengths and optional embedded
+        /// juxtapositions (Carle and Fogg).
+        ///
+        /// Parameters
+        /// ----------
+        /// proportions : array_like
+        ///     Volume proportion of each category.
+        /// mean_lengths : array_like
+        ///     Mean bed length of each category.
+        /// embedded : array_like, optional
+        ///     ``(k, k)`` embedded transition probabilities; the background row and column are
+        ///     filled from the others. Without it, the maximum-entropy chain.
+        /// background : int
+        ///     Background category; -1 means the last.
+        /// symmetric : bool
+        ///     Read only the upper triangle of ``embedded`` and fill the rest by symmetry.
+        /// direction : {"up", "down"}
+        ///
+        /// Returns
+        /// -------
+        /// MarkovChain
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When the proportions do not sum to 1, a mean length is not positive, or the
+        ///     juxtapositions give no valid generator.
+        #[staticmethod]
+        #[pyo3(
+            signature = (proportions, mean_lengths, embedded=None, *, background=-1, symmetric=false, direction="up"),
+            text_signature = "(proportions, mean_lengths, embedded=None, *, background=-1, symmetric=False, direction='up')"
+        )]
+        fn from_geology(
+            proportions: &Bound<PyAny>,
+            mean_lengths: &Bound<PyAny>,
+            embedded: Option<&Bound<PyAny>>,
+            background: i64,
+            symmetric: bool,
+            direction: &str,
+        ) -> PyResult<Self> {
+            let p = floats(proportions, "proportions")?;
+            let l = floats(mean_lengths, "mean_lengths")?;
+            let e = opt_mat(embedded, "embedded")?;
+            let background = background_index(background, p.len())?;
+            let chain = MarkovChain::from_geology(
+                &p,
+                &l,
+                e.as_ref(),
+                background,
+                symmetric,
+                self::direction(direction)?,
+            )
+            .map_err(to_rust)?;
+            Ok(Self::built(chain, "embedded", None))
+        }
+
+        /// Transition matrix at lag ``h``.
+        ///
+        /// Parameters
+        /// ----------
+        /// h : float or array_like
+        ///     Lag along the direction; whole steps for a fixed chain without a generator.
+        ///
+        /// Returns
+        /// -------
+        /// numpy.ndarray
+        ///     ``(k, k)`` for a scalar, ``(n, k, k)`` for an array.
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When the chain is not fitted, a lag is invalid for it, or the stack exceeds the
+        ///     available memory.
+        fn transition_at<'py>(
+            &self,
+            py: Python<'py>,
+            h: &Bound<'py, PyAny>,
+        ) -> PyResult<Bound<'py, PyAny>> {
+            let c = self.fitted()?;
+            let (hs, scalar) = scalar_or_floats(h, "h")?;
+            if scalar {
+                let t = c.transition_at(hs[0]).map_err(to_rust)?;
+                return Ok(mat2(py, t.matrix()).into_any());
+            }
+            Ok(try_stack_mats(py, hs.len(), c.k(), "transition_at output", |i| {
+                Ok(c.transition_at(hs[i]).map_err(to_rust)?.matrix().clone())
+            })?
+            .into_any())
+        }
+
+        /// Test of the counts against independence (quasi-independence for embedded chains).
+        ///
+        /// Parameters
+        /// ----------
+        /// method : {"g", "pearson"}
+        ///
+        /// Returns
+        /// -------
+        /// TestResult
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When the chain has no counts (built from a matrix) or ``method`` is unknown.
+        #[pyo3(signature = (*, method="g"))]
+        fn independence_test(&self, method: &str) -> PyResult<PyTestResult> {
+            self.fitted()?
+                .independence_test(self::method(method)?)
+                .map(PyTestResult)
+                .map_err(to_rust)
+        }
+
+        /// Bowker test of symmetry of the counts.
+        ///
+        /// Returns
+        /// -------
+        /// TestResult
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When the chain has no counts.
+        fn symmetry_test(&self) -> PyResult<PyTestResult> {
+            self.fitted()?
+                .symmetry_test()
+                .map(PyTestResult)
+                .map_err(to_rust)
+        }
+
+        /// Hattori (1976) entropies of the chain, in bits.
+        ///
+        /// Returns
+        /// -------
+        /// Entropy
+        ///     ``post`` and ``pre`` per category (``pre`` is NaN for a category never entered),
+        ///     their normalized forms, the whole-chain entropy ``chain`` and its maximum ``max``.
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When the chain is not fitted.
+        fn entropy(&self) -> PyResult<PyEntropy> {
+            self.fitted()?.entropy().map(PyEntropy).map_err(to_rust)
+        }
+
+        /// Observed minus quasi-independent embedded transition probabilities.
+        ///
+        /// Returns
+        /// -------
+        /// numpy.ndarray
+        ///     ``(k, k)``.
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When the chain has no embedded counts.
+        fn difference_matrix<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+            Ok(mat2(
+                py,
+                &self.fitted()?.difference_matrix().map_err(to_rust)?,
+            ))
+        }
+
+        /// ``F - F^T`` of the transition flux ``F``: zero for a reversible chain.
+        ///
+        /// Returns
+        /// -------
+        /// numpy.ndarray
+        ///     ``(k, k)``.
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When the chain is not fitted.
+        fn asymmetry<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+            Ok(mat2(py, &self.fitted()?.asymmetry().map_err(to_rust)?))
+        }
+
+        /// Kemeny and Snell standard deviation of the proportions over ``n_steps`` steps.
+        ///
+        /// Parameters
+        /// ----------
+        /// n_steps : int
+        ///     Steps of the chain, at least 1.
+        ///
+        /// Returns
+        /// -------
+        /// numpy.ndarray
+        ///     ``(k,)``.
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When the chain is not fitted or ``n_steps`` is 0.
+        fn proportion_std<'py>(
+            &self,
+            py: Python<'py>,
+            n_steps: usize,
+        ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+            Ok(vec1(
+                py,
+                self.fitted()?.proportion_std(n_steps).map_err(to_rust)?,
+            ))
+        }
+
+        /// Seeded simulation over a length along the direction.
+        ///
+        /// Parameters
+        /// ----------
+        /// length : float
+        ///     Fixed chains: a multiple of ``step``. Chains with a generator: any positive length.
+        /// n : int
+        ///     Number of realizations.
+        /// seed : int
+        /// hard_from, hard_to, hard_codes : array_like, optional
+        ///     Conditioning intervals as lengths along the direction from 0; a point has
+        ///     ``from == to``. Fixed chains freeze the cells whose centres an interval covers, and
+        ///     the cell that contains a point.
+        /// start : int, "stationary" or None
+        ///     Category at position 0, or a draw from the stationary law (None).
+        ///
+        /// Returns
+        /// -------
+        /// numpy.ndarray or dict
+        ///     Fixed chains: int64 ``(n, length / step)``, column ``i`` the ``i``-th step along the
+        ///     direction (for "up", column 0 is the deepest; reverse the columns for top-down rows).
+        ///     Chains with a generator: a dict of arrays ``realization``, ``from``, ``to`` and
+        ///     ``code``, one entry per bed, positions along the direction.
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When the chain is not fitted, ``length`` is not a positive multiple of a fixed
+        ///     step, the conditioning contradicts itself, or ``seed`` is out of range.
+        #[pyo3(signature = (length, *, n=1, seed=0, hard_from=None, hard_to=None, hard_codes=None, start=None))]
+        #[allow(clippy::too_many_arguments)]
+        fn simulate<'py>(
+            &self,
+            py: Python<'py>,
+            length: f64,
+            n: usize,
+            seed: i128,
+            hard_from: Option<Bound<'py, PyAny>>,
+            hard_to: Option<Bound<'py, PyAny>>,
+            hard_codes: Option<Bound<'py, PyAny>>,
+            start: Option<Bound<'py, PyAny>>,
+        ) -> PyResult<Bound<'py, PyAny>> {
+            self.run_simulate(
+                py,
+                seed,
+                hard_from.as_ref(),
+                hard_to.as_ref(),
+                hard_codes.as_ref(),
+                start.as_ref(),
+                n,
+                |c, hard| match c.kind {
+                    Kind::Fixed { step } => {
+                        let steps = (length / step).round();
+                        if !(length > 0.0 && (length - steps * step).abs() <= 1e-9 * step) {
+                            return Err(invalid(format!(
+                                "length {length} must be a positive multiple of the step {step}"
+                            )));
+                        }
+                        let (mut from, mut to, mut keep) = (vec![], vec![], vec![]);
+                        for i in 0..hard.codes.len() {
+                            let (a, b) = if hard.from[i] == hard.to[i] {
+                                let cell = (hard.from[i] / step).floor().clamp(0.0, steps - 1.0);
+                                (cell, cell)
+                            } else {
+                                (
+                                    (hard.from[i] / step - 0.5).ceil().max(0.0),
+                                    (hard.to[i] / step - 0.5).floor().min(steps - 1.0),
+                                )
+                            };
+                            if a <= b {
+                                from.push(a);
+                                to.push(b);
+                                keep.push(hard.codes[i]);
+                            }
+                        }
+                        Ok((Target::Steps(steps as usize), Hard { from, to, codes: keep }))
+                    }
+                    _ => Ok((Target::Length(length), hard)),
+                },
+            )
+        }
+
+        /// Seeded simulation of a number of beds with an embedded transition matrix.
+        ///
+        /// Parameters
+        /// ----------
+        /// n_beds : int
+        /// n : int
+        /// seed : int
+        /// hard_from, hard_to, hard_codes : array_like, optional
+        ///     Conditioning as bed indices (inclusive).
+        /// start : int, "stationary" or None
+        ///     Category of the first bed, or a draw from the stationary law (None).
+        ///
+        /// Returns
+        /// -------
+        /// numpy.ndarray
+        ///     int64 ``(n, n_beds)``, beds in order along the direction.
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When the chain has no embedded matrix, the conditioning contradicts itself, or
+        ///     ``seed`` is out of range.
+        #[pyo3(signature = (n_beds, *, n=1, seed=0, hard_from=None, hard_to=None, hard_codes=None, start=None))]
+        #[allow(clippy::too_many_arguments)]
+        fn simulate_beds<'py>(
+            &self,
+            py: Python<'py>,
+            n_beds: usize,
+            n: usize,
+            seed: i128,
+            hard_from: Option<Bound<'py, PyAny>>,
+            hard_to: Option<Bound<'py, PyAny>>,
+            hard_codes: Option<Bound<'py, PyAny>>,
+            start: Option<Bound<'py, PyAny>>,
+        ) -> PyResult<Bound<'py, PyAny>> {
+            self.run_simulate(
+                py,
+                seed,
+                hard_from.as_ref(),
+                hard_to.as_ref(),
+                hard_codes.as_ref(),
+                start.as_ref(),
+                n,
+                |_, h| Ok((Target::Beds(n_beds), h)),
+            )
+        }
+
+        fn __repr__(&self) -> String {
+            match &self.chain {
+                Some(c) => format!(
+                    "MarkovChain(kind={:?}, direction={:?}, n_categories={})",
+                    self.kind(),
+                    self.direction(),
+                    c.k()
+                ),
+                None => format!(
+                    "MarkovChain(kind={:?}, direction={:?}, unfitted)",
+                    self.settings.kind,
+                    self.direction()
+                ),
+            }
+        }
+    }
+    getters {
+        /// "embedded", "fixed" or "continuous" (built from rates or geology).
+        kind(self) -> &str => match self.chain.as_ref().map(|c| c.kind) {
             Some(Kind::Continuous) => "continuous",
             _ => &self.settings.kind,
-        }
-    }
-    /// "up" or "down".
-    #[getter]
-    fn direction(&self) -> &'static str {
-        direction_name(self.settings.direction)
-    }
-    /// Step of a fixed chain, else None.
-    #[getter]
-    fn step(&self) -> Option<f64> {
-        match self.chain.as_ref().map(|c| c.kind) {
+        };
+        /// "up" or "down".
+        direction(self) -> &'static str => direction_name(self.settings.direction);
+        /// Step of a fixed chain, else None.
+        step(self) -> Option<f64> => match self.chain.as_ref().map(|c| c.kind) {
             Some(Kind::Fixed { step }) => Some(step),
             _ => None,
-        }
-    }
-    /// Number of categories ``k``; InvalidInput before fitting.
-    #[getter]
-    fn n_categories(&self) -> PyResult<usize> {
-        Ok(self.fitted()?.k())
-    }
-    /// Transition counts (bed transitions for embedded, step transitions for fixed), or None.
-    #[getter]
-    fn counts<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
-        Ok(self.fitted()?.counts.as_ref().map(|m| mat2(py, m)))
-    }
-    /// ``(k, k)`` row-stochastic transition matrix (embedded or one step).
-    #[getter]
-    fn transition_matrix<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        Ok(mat2(py, self.fitted()?.transition.matrix()))
-    }
-    /// Generator ``Q`` with ``P(h) = exp(Q h)``, or None.
-    #[getter]
-    fn generator<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
-        Ok(self
-            .fitted()?
-            .generator
-            .as_ref()
-            .map(|q| mat2(py, q.matrix())))
-    }
-    /// ``(k,)`` stationary proportions.
-    #[getter]
-    fn proportions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        Ok(vec1(py, self.fitted()?.proportions.clone()))
-    }
-    /// ``(k,)`` mean bed length per category, or None for a fixed chain.
-    #[getter]
-    fn mean_lengths<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray1<f64>>>> {
-        Ok(self.fitted()?.mean_lengths.clone().map(|v| vec1(py, v)))
-    }
-    /// ``(k,)`` frequency of each category among beds (embedded) or steps (fixed).
-    #[getter]
-    fn bed_frequencies<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        Ok(vec1(py, self.fitted()?.bed_frequencies.clone()))
-    }
-    /// Fixed chains: largest change made to ``logm(P) / step`` to make it a generator.
-    #[getter]
-    fn projection_distance(&self) -> PyResult<Option<f64>> {
-        Ok(self.fitted()?.projection.map(|p| p.distance))
-    }
-
-    /// Transition matrix at lag ``h``.
-    ///
-    /// Parameters
-    /// ----------
-    /// h : float or array_like
-    ///     Lag along the direction; whole steps for a fixed chain without a generator.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     ``(k, k)`` for a scalar, ``(n, k, k)`` for an array.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the chain is not fitted, a lag is invalid for it, or the stack exceeds the
-    ///     available memory.
-    fn transition_at<'py>(
-        &self,
-        py: Python<'py>,
-        h: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let c = self.fitted()?;
-        let (hs, scalar) = scalar_or_floats(h, "h")?;
-        if scalar {
-            let t = c.transition_at(hs[0]).map_err(to_rust)?;
-            return Ok(mat2(py, t.matrix()).into_any());
-        }
-        let k = c.k();
-        let need = (hs.len() as u64).saturating_mul((k * k * 8) as u64);
-        transiograms_core::memory::check(need, None, "transition_at output").map_err(to_rust)?;
-        let mut out = numpy::ndarray::Array3::<f64>::zeros((hs.len(), k, k));
-        for (n, &h) in hs.iter().enumerate() {
-            let t = c.transition_at(h).map_err(to_rust)?;
-            let m = t.matrix();
-            for i in 0..k {
-                for j in 0..k {
-                    out[(n, i, j)] = m[(i, j)];
-                }
-            }
-        }
-        Ok(numpy::IntoPyArray::into_pyarray(out, py).into_any())
-    }
-
-    /// Test of the counts against independence (quasi-independence for embedded chains).
-    ///
-    /// Parameters
-    /// ----------
-    /// method : {"g", "pearson"}
-    ///
-    /// Returns
-    /// -------
-    /// TestResult
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the chain has no counts (built from a matrix) or ``method`` is unknown.
-    #[pyo3(signature = (*, method="g"))]
-    fn independence_test(&self, method: &str) -> PyResult<PyTestResult> {
-        self.fitted()?
-            .independence_test(self::method(method)?)
-            .map(PyTestResult)
-            .map_err(to_rust)
-    }
-
-    /// Bowker test of symmetry of the counts.
-    ///
-    /// Returns
-    /// -------
-    /// TestResult
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the chain has no counts.
-    fn symmetry_test(&self) -> PyResult<PyTestResult> {
-        self.fitted()?
-            .symmetry_test()
-            .map(PyTestResult)
-            .map_err(to_rust)
-    }
-
-    /// Hattori (1976) entropies of the chain, in bits.
-    ///
-    /// Returns
-    /// -------
-    /// Entropy
-    ///     ``post`` and ``pre`` per category (``pre`` is NaN for a category never entered),
-    ///     their normalized forms, the whole-chain entropy ``chain`` and its maximum ``max``.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the chain is not fitted.
-    fn entropy(&self) -> PyResult<PyEntropy> {
-        self.fitted()?.entropy().map(PyEntropy).map_err(to_rust)
-    }
-
-    /// Observed minus quasi-independent embedded transition probabilities.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     ``(k, k)``.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the chain has no embedded counts.
-    fn difference_matrix<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        Ok(mat2(
-            py,
-            &self.fitted()?.difference_matrix().map_err(to_rust)?,
-        ))
-    }
-
-    /// ``F - F^T`` of the transition flux ``F``: zero for a reversible chain.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     ``(k, k)``.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the chain is not fitted.
-    fn asymmetry<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        Ok(mat2(py, &self.fitted()?.asymmetry().map_err(to_rust)?))
-    }
-
-    /// Kemeny and Snell standard deviation of the proportions over ``n_steps`` steps.
-    ///
-    /// Parameters
-    /// ----------
-    /// n_steps : int
-    ///     Steps of the chain, at least 1.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     ``(k,)``.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the chain is not fitted or ``n_steps`` is 0.
-    fn proportion_std<'py>(
-        &self,
-        py: Python<'py>,
-        n_steps: usize,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        Ok(vec1(
-            py,
-            self.fitted()?.proportion_std(n_steps).map_err(to_rust)?,
-        ))
-    }
-
-    /// Seeded simulation over a length along the direction.
-    ///
-    /// Parameters
-    /// ----------
-    /// length : float
-    ///     Fixed chains: a multiple of ``step``. Chains with a generator: any positive length.
-    /// n : int
-    ///     Number of realizations.
-    /// seed : int
-    /// hard_from, hard_to, hard_codes : array_like, optional
-    ///     Conditioning intervals as lengths along the direction from 0; a point has
-    ///     ``from == to``. Fixed chains freeze the cells whose centres an interval covers, and
-    ///     the cell that contains a point.
-    /// start : int, "stationary" or None
-    ///     Category at position 0, or a draw from the stationary law (None).
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray or dict
-    ///     Fixed chains: int64 ``(n, length / step)``, column ``i`` the ``i``-th step along the
-    ///     direction (for "up", column 0 is the deepest; reverse the columns for top-down rows).
-    ///     Chains with a generator: a dict of arrays ``realization``, ``from``, ``to`` and
-    ///     ``code``, one entry per bed, positions along the direction.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the chain is not fitted, ``length`` is not a positive multiple of a fixed
-    ///     step, the conditioning contradicts itself, or ``seed`` is out of range.
-    #[pyo3(signature = (length, *, n=1, seed=0, hard_from=None, hard_to=None, hard_codes=None, start=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn simulate<'py>(
-        &self,
-        py: Python<'py>,
-        length: f64,
-        n: usize,
-        seed: i128,
-        hard_from: Option<Bound<'py, PyAny>>,
-        hard_to: Option<Bound<'py, PyAny>>,
-        hard_codes: Option<Bound<'py, PyAny>>,
-        start: Option<Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let seed = crate::args::seed(seed)?;
-        let c = self.fitted()?;
-        let mut hard = Self::hard(hard_from.as_ref(), hard_to.as_ref(), hard_codes.as_ref())?;
-        let start = match &start {
-            Some(s) if !s.is_none() => Self::start(s)?,
-            _ => Start::Stationary,
         };
-        let target = match c.kind {
-            Kind::Fixed { step } => {
-                let steps = (length / step).round();
-                if !(length > 0.0 && (length - steps * step).abs() <= 1e-9 * step) {
-                    return Err(invalid(format!(
-                        "length {length} must be a positive multiple of the step {step}"
-                    )));
-                }
-                let (mut from, mut to, mut keep) = (vec![], vec![], vec![]);
-                for i in 0..hard.codes.len() {
-                    let (a, b) = if hard.from[i] == hard.to[i] {
-                        let c = (hard.from[i] / step).floor().clamp(0.0, steps - 1.0);
-                        (c, c)
-                    } else {
-                        (
-                            (hard.from[i] / step - 0.5).ceil().max(0.0),
-                            (hard.to[i] / step - 0.5).floor().min(steps - 1.0),
-                        )
-                    };
-                    if a <= b {
-                        from.push(a);
-                        to.push(b);
-                        keep.push(hard.codes[i]);
-                    }
-                }
-                hard = Hard {
-                    from,
-                    to,
-                    codes: keep,
-                };
-                Target::Steps(steps as usize)
-            }
-            _ => Target::Length(length),
-        };
-        let out = py
-            .detach(|| c.simulate(target, &hard, start, n, seed))
-            .map_err(to_rust)?;
-        match out {
-            Simulated::Codes(rows) => codes2(py, &rows),
-            Simulated::Beds(beds) => beds_dict(py, &beds),
-        }
+        /// Number of categories ``k``; InvalidInput before fitting.
+        n_categories(self) -> PyResult<usize> => Ok(self.fitted()?.k());
+        /// Transition counts (bed transitions for embedded, step transitions for fixed), or None.
+        counts(self, py) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> => Ok(self.fitted()?.counts.as_ref().map(|m| mat2(py, m)));
+        /// ``(k, k)`` row-stochastic transition matrix (embedded or one step).
+        transition_matrix(self, py) -> PyResult<Bound<'py, PyArray2<f64>>> => Ok(mat2(py, self.fitted()?.transition.matrix()));
+        /// Generator ``Q`` with ``P(h) = exp(Q h)``, or None.
+        generator(self, py) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> => Ok(self.fitted()?.generator.as_ref().map(|q| mat2(py, q.matrix())));
+        /// ``(k,)`` stationary proportions.
+        proportions(self, py) -> PyResult<Bound<'py, PyArray1<f64>>> => Ok(vec1(py, self.fitted()?.proportions.clone()));
+        /// ``(k,)`` mean bed length per category, or None for a fixed chain.
+        mean_lengths(self, py) -> PyResult<Option<Bound<'py, PyArray1<f64>>>> => Ok(self.fitted()?.mean_lengths.clone().map(|v| vec1(py, v)));
+        /// ``(k,)`` frequency of each category among beds (embedded) or steps (fixed).
+        bed_frequencies(self, py) -> PyResult<Bound<'py, PyArray1<f64>>> => Ok(vec1(py, self.fitted()?.bed_frequencies.clone()));
+        /// Fixed chains: largest change made to ``logm(P) / step`` to make it a generator.
+        projection_distance(self) -> PyResult<Option<f64>> => Ok(self.fitted()?.projection.map(|p| p.distance));
     }
-
-    /// Seeded simulation of a number of beds with an embedded transition matrix.
-    ///
-    /// Parameters
-    /// ----------
-    /// n_beds : int
-    /// n : int
-    /// seed : int
-    /// hard_from, hard_to, hard_codes : array_like, optional
-    ///     Conditioning as bed indices (inclusive).
-    /// start : int, "stationary" or None
-    ///     Category of the first bed, or a draw from the stationary law (None).
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     int64 ``(n, n_beds)``, beds in order along the direction.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the chain has no embedded matrix, the conditioning contradicts itself, or
-    ///     ``seed`` is out of range.
-    #[pyo3(signature = (n_beds, *, n=1, seed=0, hard_from=None, hard_to=None, hard_codes=None, start=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn simulate_beds<'py>(
-        &self,
-        py: Python<'py>,
-        n_beds: usize,
-        n: usize,
-        seed: i128,
-        hard_from: Option<Bound<'py, PyAny>>,
-        hard_to: Option<Bound<'py, PyAny>>,
-        hard_codes: Option<Bound<'py, PyAny>>,
-        start: Option<Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let seed = crate::args::seed(seed)?;
-        let c = self.fitted()?;
-        let hard = Self::hard(hard_from.as_ref(), hard_to.as_ref(), hard_codes.as_ref())?;
-        let start = match &start {
-            Some(s) if !s.is_none() => Self::start(s)?,
-            _ => Start::Stationary,
-        };
-        let out = py
-            .detach(|| c.simulate(Target::Beds(n_beds), &hard, start, n, seed))
-            .map_err(to_rust)?;
-        match out {
-            Simulated::Codes(rows) => codes2(py, &rows),
-            Simulated::Beds(beds) => beds_dict(py, &beds),
-        }
-    }
-
-    /// JSON text of this object; ``MarkovChain.from_json`` reads it back.
-    ///
-    /// Returns
-    /// -------
-    /// str
-    fn to_json(&self) -> PyResult<String> {
-        json(self)
-    }
-
-    /// MarkovChain from the text written by ``to_json``.
-    ///
-    /// Parameters
-    /// ----------
-    /// text : str
-    ///
-    /// Returns
-    /// -------
-    /// MarkovChain
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``text`` is not MarkovChain JSON or describes an invalid MarkovChain.
-    #[staticmethod]
-    fn from_json(text: &str) -> PyResult<Self> {
-        unjson(text, "MarkovChain")
-    }
-
-    fn __repr__(&self) -> String {
-        match &self.chain {
-            Some(c) => format!(
-                "MarkovChain(kind={:?}, direction={:?}, n_categories={})",
-                self.kind(),
-                self.direction(),
-                c.k()
-            ),
-            None => format!(
-                "MarkovChain(kind={:?}, direction={:?}, unfitted)",
-                self.settings.kind,
-                self.direction()
-            ),
-        }
-    }
+    json: serde(json, |t| unjson(t, "MarkovChain"))
 }
 
 fn beds_dict<'py>(
@@ -1061,12 +896,14 @@ fn beds_dict<'py>(
         t.extend(to);
         c.extend(codes.iter().map(|&c| c as i64));
     }
-    let d = PyDict::new(py);
-    d.set_item("realization", PyArray1::from_vec(py, r))?;
-    d.set_item("from", PyArray1::from_vec(py, f))?;
-    d.set_item("to", PyArray1::from_vec(py, t))?;
-    d.set_item("code", PyArray1::from_vec(py, c))?;
-    Ok(d.into_any())
+    Ok(py_dict!(
+        py,
+        "realization" => PyArray1::from_vec(py, r),
+        "from" => PyArray1::from_vec(py, f),
+        "to" => PyArray1::from_vec(py, t),
+        "code" => PyArray1::from_vec(py, c),
+    )?
+    .into_any())
 }
 
 pub fn background_index(background: i64, k: usize) -> PyResult<usize> {
@@ -1111,172 +948,140 @@ pub fn background_index(background: i64, k: usize) -> PyResult<usize> {
 #[pyclass(module = "transiograms", name = "Sojourn", frozen)]
 pub struct PySojourn(pub transiograms_chain::Sojourn);
 
-#[pymethods]
-impl PySojourn {
-    /// ``(k,)`` beds per category.
-    #[getter]
-    fn n_beds<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
-        PyArray1::from_vec(py, self.0.n_beds.iter().map(|&n| n as i64).collect())
-    }
-    /// ``(k,)`` beds cut by the end of a run (censored).
-    #[getter]
-    fn n_open<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
-        PyArray1::from_vec(py, self.0.n_open.iter().map(|&n| n as i64).collect())
-    }
-    /// ``(k,)`` total thickness per category.
-    #[getter]
-    fn total<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        vec1(py, self.0.total.clone())
-    }
-    /// ``(k,)`` total thickness divided by the number of closed beds (the censored
-    /// exponential MLE).
-    #[getter]
-    fn mean_length<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        vec1(py, self.0.mean_length.clone())
-    }
-
-    /// Thickness of every bed of ``code`` and whether it is open (censored).
-    ///
-    /// Parameters
-    /// ----------
-    /// code : int
-    ///
-    /// Returns
-    /// -------
-    /// thickness : numpy.ndarray
-    /// open : numpy.ndarray
-    ///     bool, True for a bed cut by the end of its run.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``code`` is not a category.
-    fn thickness<'py>(
-        &self,
-        py: Python<'py>,
-        code: usize,
-    ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<bool>>)> {
-        self.check(code)?;
-        Ok((
-            vec1(py, self.0.thickness[code].clone()),
-            PyArray1::from_vec(py, self.0.open[code].clone()),
-        ))
-    }
-
-    /// Kaplan-Meier survival of the thickness of ``code``, open beds censored.
-    ///
-    /// Parameters
-    /// ----------
-    /// code : int
-    ///
-    /// Returns
-    /// -------
-    /// thickness : numpy.ndarray
-    ///     Distinct event thicknesses, ascending.
-    /// survival : numpy.ndarray
-    ///     Survival just after each.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``code`` is not a category.
-    fn survival<'py>(
-        &self,
-        py: Python<'py>,
-        code: usize,
-    ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
-        self.check(code)?;
-        let (t, s) = self.0.survival(code as Code);
-        Ok((vec1(py, t), vec1(py, s)))
-    }
-
-    /// Kolmogorov-Smirnov test of exponential thickness for ``code``, p value by seeded
-    /// parametric bootstrap.
-    ///
-    /// Parameters
-    /// ----------
-    /// code : int
-    /// n_bootstrap : int
-    ///     Bootstrap samples.
-    /// seed : int
-    ///     Seed in ``0..2**64-1``.
-    ///
-    /// Returns
-    /// -------
-    /// TestResult
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``code`` is not a category, it has no closed bed, or ``seed`` is out of range.
-    #[pyo3(signature = (code, *, n_bootstrap=999, seed=0))]
-    fn exponential_test(
-        &self,
-        py: Python,
-        code: usize,
-        n_bootstrap: usize,
-        seed: i128,
-    ) -> PyResult<PyTestResult> {
-        let seed = crate::args::seed(seed)?;
-        self.check(code)?;
-        py.detach(|| self.0.exponential_test(code as Code, n_bootstrap, seed))
-            .map(PyTestResult)
-            .map_err(to_rust)
-    }
-
-    /// JSON text of this object; ``Sojourn.from_json`` reads it back.
-    ///
-    /// Returns
-    /// -------
-    /// str
-    fn to_json(&self) -> PyResult<String> {
-        json(&self.0)
-    }
-    /// Sojourn from the text written by ``to_json``.
-    ///
-    /// Parameters
-    /// ----------
-    /// text : str
-    ///
-    /// Returns
-    /// -------
-    /// Sojourn
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``text`` is not Sojourn JSON or describes an invalid Sojourn.
-    #[staticmethod]
-    fn from_json(text: &str) -> PyResult<Self> {
-        let s: transiograms_chain::Sojourn = unjson(text, "Sojourn")?;
-        let m = s.n_beds.len();
-        let lengths = [
-            s.n_open.len(),
-            s.total.len(),
-            s.mean_length.len(),
-            s.thickness.len(),
-            s.open.len(),
-        ];
-        if lengths.iter().any(|&l| l != m) {
-            return Err(invalid(format!(
-                "Sojourn JSON needs {m} entries in every field, as in n_beds"
-            )));
+py_class_impl! {
+    impl PySojourn {
+        /// Thickness of every bed of ``code`` and whether it is open (censored).
+        ///
+        /// Parameters
+        /// ----------
+        /// code : int
+        ///
+        /// Returns
+        /// -------
+        /// thickness : numpy.ndarray
+        /// open : numpy.ndarray
+        ///     bool, True for a bed cut by the end of its run.
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When ``code`` is not a category.
+        fn thickness<'py>(
+            &self,
+            py: Python<'py>,
+            code: usize,
+        ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<bool>>)> {
+            self.check(code)?;
+            Ok((
+                vec1(py, self.0.thickness[code].clone()),
+                PyArray1::from_vec(py, self.0.open[code].clone()),
+            ))
         }
-        if let Some(i) = (0..m).find(|&i| s.thickness[i].len() != s.open[i].len()) {
-            return Err(invalid(format!(
-                "Sojourn JSON category {i} has {} thicknesses but {} open flags",
-                s.thickness[i].len(),
-                s.open[i].len()
-            )));
+
+        /// Kaplan-Meier survival of the thickness of ``code``, open beds censored.
+        ///
+        /// Parameters
+        /// ----------
+        /// code : int
+        ///
+        /// Returns
+        /// -------
+        /// thickness : numpy.ndarray
+        ///     Distinct event thicknesses, ascending.
+        /// survival : numpy.ndarray
+        ///     Survival just after each.
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When ``code`` is not a category.
+        fn survival<'py>(
+            &self,
+            py: Python<'py>,
+            code: usize,
+        ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
+            self.check(code)?;
+            let (t, s) = self.0.survival(code as Code);
+            Ok((vec1(py, t), vec1(py, s)))
         }
-        Ok(Self(s))
+
+        /// Kolmogorov-Smirnov test of exponential thickness for ``code``, p value by seeded
+        /// parametric bootstrap.
+        ///
+        /// Parameters
+        /// ----------
+        /// code : int
+        /// n_bootstrap : int
+        ///     Bootstrap samples.
+        /// seed : int
+        ///     Seed in ``0..2**64-1``.
+        ///
+        /// Returns
+        /// -------
+        /// TestResult
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When ``code`` is not a category, it has no closed bed, or ``seed`` is out of range.
+        #[pyo3(signature = (code, *, n_bootstrap=999, seed=0))]
+        fn exponential_test(
+            &self,
+            py: Python,
+            code: usize,
+            n_bootstrap: usize,
+            seed: i128,
+        ) -> PyResult<PyTestResult> {
+            let seed = crate::args::seed(seed)?;
+            self.check(code)?;
+            py.detach(|| self.0.exponential_test(code as Code, n_bootstrap, seed))
+                .map(PyTestResult)
+                .map_err(to_rust)
+        }
+
+        fn __repr__(&self) -> String {
+            format!("Sojourn(n_beds={:?})", self.0.n_beds)
+        }
     }
-    fn __eq__(&self, other: PyRef<Self>) -> PyResult<bool> {
-        same_json(&self.0, &other.0)
+    getters {
+        /// ``(k,)`` beds per category.
+        n_beds(self, py) -> Bound<'py, PyArray1<i64>> => vec1_i64(py, self.0.n_beds.iter().copied());
+        /// ``(k,)`` beds cut by the end of a run (censored).
+        n_open(self, py) -> Bound<'py, PyArray1<i64>> => vec1_i64(py, self.0.n_open.iter().copied());
+        /// ``(k,)`` total thickness per category.
+        total(self, py) -> Bound<'py, PyArray1<f64>> => vec1(py, self.0.total.clone());
+        /// ``(k,)`` total thickness divided by the number of closed beds (the censored
+        /// exponential MLE).
+        mean_length(self, py) -> Bound<'py, PyArray1<f64>> => vec1(py, self.0.mean_length.clone());
     }
-    fn __repr__(&self) -> String {
-        format!("Sojourn(n_beds={:?})", self.0.n_beds)
-    }
+    json: custom(
+        |s| json(&s.0),
+        |text| {
+            let s: transiograms_chain::Sojourn = unjson(text, "Sojourn")?;
+            let m = s.n_beds.len();
+            let lengths = [
+                s.n_open.len(),
+                s.total.len(),
+                s.mean_length.len(),
+                s.thickness.len(),
+                s.open.len(),
+            ];
+            if lengths.iter().any(|&l| l != m) {
+                return Err(invalid(format!(
+                    "Sojourn JSON needs {m} entries in every field, as in n_beds"
+                )));
+            }
+            if let Some(i) = (0..m).find(|&i| s.thickness[i].len() != s.open[i].len()) {
+                return Err(invalid(format!(
+                    "Sojourn JSON category {i} has {} thicknesses but {} open flags",
+                    s.thickness[i].len(),
+                    s.open[i].len()
+                )));
+            }
+            Ok(Self(s))
+        },
+        eq_json
+    )
 }
 
 impl PySojourn {
@@ -1350,17 +1155,9 @@ fn order_test<'py>(
     categories: Option<Bound<'py, PyAny>>,
     data: Option<Bound<'py, PyAny>>,
 ) -> PyResult<PyTestResult> {
-    let (seqs, sampled) = sequence_set_step(SequenceArgs {
-        codes,
-        holes,
-        from_,
-        to,
-        depth,
-        step,
-        gap,
-        categories,
-        data,
-    })?;
+    let (seqs, sampled) = sequence_set_step(seq_args!(
+        codes, holes, from_, to, depth, step, gap, categories, data
+    ))?;
     let opts = options(kind, direction, gap, sampled)?;
     let m = self::method(method)?;
     py.detach(|| transiograms_chain::order_test(&seqs, &opts, order, m))
@@ -1418,30 +1215,35 @@ fn select_order<'py>(
     categories: Option<Bound<'py, PyAny>>,
     data: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (seqs, sampled) = sequence_set_step(SequenceArgs {
-        codes,
-        holes,
-        from_,
-        to,
-        depth,
-        step,
-        gap,
-        categories,
-        data,
-    })?;
+    let (seqs, sampled) = sequence_set_step(seq_args!(
+        codes, holes, from_, to, depth, step, gap, categories, data
+    ))?;
     let opts = options("fixed", direction, gap, sampled)?;
     let t = py
         .detach(|| transiograms_chain::select_order(&seqs, &opts, max_order))
         .map_err(to_rust)?;
-    let ints = |v: &[usize]| PyArray1::from_vec(py, v.iter().map(|&x| x as i64).collect());
-    let d = PyDict::new(py);
-    d.set_item("order", ints(&t.orders))?;
-    d.set_item("log_likelihood", vec1(py, t.log_likelihood))?;
-    d.set_item("n_params", ints(&t.n_params))?;
-    d.set_item("aic", vec1(py, t.aic))?;
-    d.set_item("bic", vec1(py, t.bic))?;
-    d.set_item("n_transitions", ints(&[t.n_transitions]))?;
-    Ok(d)
+    py_dict!(
+        py,
+        "order" => vec1_i64(py, t.orders),
+        "log_likelihood" => vec1(py, t.log_likelihood),
+        "n_params" => vec1_i64(py, t.n_params),
+        "aic" => vec1(py, t.aic),
+        "bic" => vec1(py, t.bic),
+        "n_transitions" => vec1_i64(py, [t.n_transitions]),
+    )
+}
+
+fn group_rows(labels: &[String]) -> Vec<Vec<usize>> {
+    let mut slot: std::collections::HashMap<&str, usize> = Default::default();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, g) in labels.iter().enumerate() {
+        let idx = *slot.entry(g.as_str()).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[idx].push(i);
+    }
+    groups
 }
 
 /// Test that groups of holes share one transition matrix.
@@ -1494,15 +1296,9 @@ fn homogeneity_test<'py>(
     categories: Option<Bound<'py, PyAny>>,
     data: Option<Bound<'py, PyAny>>,
 ) -> PyResult<PyTestResult> {
-    let np = py.import("numpy")?;
     let codes_is_proto = crate::protocol::is_protocol(&codes)?;
-    let data_is_proto = data
-        .as_ref()
-        .filter(|d| !d.is_none())
-        .map(crate::protocol::is_protocol)
-        .transpose()?
-        .unwrap_or(false);
-    if codes_is_proto || data_is_proto {
+    let data_is_proto = crate::protocol::is_opt_protocol(data.as_ref())?;
+    let (sets, sampled) = if codes_is_proto || data_is_proto {
         if gap.is_nan() || gap < 0.0 {
             return Err(invalid(format!("gap must be >= 0, got {gap}")));
         }
@@ -1525,14 +1321,13 @@ fn homogeneity_test<'py>(
             } else if let Some(ccols) = &p.collar_columns
                 && let Some(ccol) = ccols.get_item(gname)?
             {
-                let h_labels = hole_ids(
-                    Some(&ccol),
-                    p.hole_index
-                        .iter()
-                        .map(|&i| i as usize + 1)
-                        .max()
-                        .unwrap_or(0),
-                )?;
+                let h_n = p
+                    .hole_index
+                    .iter()
+                    .map(|&i| i as usize + 1)
+                    .max()
+                    .unwrap_or(0);
+                let h_labels = hole_ids(Some(&ccol), h_n)?;
                 p.hole_index
                     .iter()
                     .map(|&hi| h_labels[hi as usize].clone())
@@ -1545,75 +1340,50 @@ fn homogeneity_test<'py>(
         } else {
             hole_ids(Some(&groups), n)?
         };
-        let mut order: Vec<String> = Vec::new();
-        for g in &labels {
-            if !order.contains(g) {
-                order.push(g.clone());
-            }
+        let sets = group_rows(&labels)
+            .into_iter()
+            .map(|rows| {
+                let gh: Vec<_> = rows.iter().map(|&i| p.holes_per_row[i].clone()).collect();
+                let gf: Vec<_> = rows.iter().map(|&i| p.from[i]).collect();
+                let gt: Vec<_> = rows.iter().map(|&i| p.to[i]).collect();
+                let gc: Vec<_> = rows.iter().map(|&i| p.codes[i]).collect();
+                SequenceSet::from_intervals(&gh, &gf, &gt, &gc, p.k).map_err(to_rust)
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        (sets, step)
+    } else {
+        let np = py.import("numpy")?;
+        let d = data.as_ref();
+        let col = |o: &Bound<'py, PyAny>, what: &str| crate::args::column(d, o, what);
+        let all = crate::args::codes(&col(&codes, "codes")?, "codes")?;
+        let labels = hole_ids(Some(&col(&groups, "groups")?), all.len())?;
+        let k = crate::args::categories_k(categories.as_ref(), &all)?;
+        let take = |o: &Option<Bound<'py, PyAny>>, rows: &Bound<'py, PyAny>, what: &str| {
+            opt_map(o.as_ref(), |o| {
+                np.call_method1("asarray", (col(o, what)?,))?.get_item(rows)
+            })
+        };
+        let mut sets = Vec::new();
+        let mut sampled = None;
+        for rows in group_rows(&labels) {
+            let rows = vec1_i64(py, rows).into_any();
+            let (set, s) = sequence_set_step(seq_args!(
+                np.call_method1("asarray", (col(&codes, "codes")?,))?
+                    .get_item(&rows)?,
+                take(&holes, &rows, "holes")?,
+                take(&from_, &rows, "from_")?,
+                take(&to, &rows, "to")?,
+                take(&depth, &rows, "depth")?,
+                step,
+                gap,
+                Some(k.into_pyobject(py)?.into_any()),
+                None
+            ))?;
+            sampled = sampled.or(s);
+            sets.push(set);
         }
-        let mut sets: Vec<SequenceSet> = Vec::new();
-        for g in &order {
-            let (mut gh, mut gf, mut gt, mut gc) = (vec![], vec![], vec![], vec![]);
-            for i in (0..n).filter(|&i| &labels[i] == g) {
-                gh.push(p.holes_per_row[i].clone());
-                gf.push(p.from[i]);
-                gt.push(p.to[i]);
-                gc.push(p.codes[i]);
-            }
-            sets.push(SequenceSet::from_intervals(&gh, &gf, &gt, &gc, p.k).map_err(to_rust)?);
-        }
-        let opts = options(kind, direction, gap, step)?;
-        let m = self::method(method)?;
-        return py
-            .detach(|| transiograms_chain::homogeneity_test(&sets, &opts, m))
-            .map(PyTestResult)
-            .map_err(to_rust);
-    }
-    let d = data.as_ref();
-    let col = |o: &Bound<'py, PyAny>, what: &str| crate::args::column(d, o, what);
-    let all = crate::args::codes(&col(&codes, "codes")?, "codes")?;
-    let n = all.len();
-    let labels = hole_ids(Some(&col(&groups, "groups")?), n)?;
-    let k = crate::args::categories_k(categories.as_ref(), &all)?;
-    let mut order: Vec<String> = Vec::new();
-    for g in &labels {
-        if !order.contains(g) {
-            order.push(g.clone());
-        }
-    }
-    let take = |o: &Option<Bound<'py, PyAny>>,
-                rows: &Bound<'py, PyAny>,
-                what: &str|
-     -> PyResult<Option<Bound<'py, PyAny>>> {
-        match o.as_ref().filter(|o| !o.is_none()) {
-            None => Ok(None),
-            Some(o) => Ok(Some(
-                np.call_method1("asarray", (col(o, what)?,))?
-                    .get_item(rows)?,
-            )),
-        }
+        (sets, sampled)
     };
-    let mut sets: Vec<SequenceSet> = Vec::new();
-    let mut sampled = None;
-    for g in &order {
-        let rows: Vec<usize> = (0..n).filter(|&i| &labels[i] == g).collect();
-        let rows = PyArray1::from_vec(py, rows.iter().map(|&r| r as i64).collect()).into_any();
-        let (set, s) = sequence_set_step(SequenceArgs {
-            codes: np
-                .call_method1("asarray", (col(&codes, "codes")?,))?
-                .get_item(&rows)?,
-            holes: take(&holes, &rows, "holes")?,
-            from_: take(&from_, &rows, "from_")?,
-            to: take(&to, &rows, "to")?,
-            depth: take(&depth, &rows, "depth")?,
-            step,
-            gap,
-            categories: Some(k.into_pyobject(py)?.into_any()),
-            data: None,
-        })?;
-        sampled = sampled.or(s);
-        sets.push(set);
-    }
     let opts = options(kind, direction, gap, sampled)?;
     let m = self::method(method)?;
     py.detach(|| transiograms_chain::homogeneity_test(&sets, &opts, m))
@@ -1661,17 +1431,9 @@ fn sojourn<'py>(
     categories: Option<Bound<'py, PyAny>>,
     data: Option<Bound<'py, PyAny>>,
 ) -> PyResult<PySojourn> {
-    let (seqs, _) = sequence_set_step(SequenceArgs {
-        codes,
-        holes,
-        from_,
-        to,
-        depth,
-        step,
-        gap,
-        categories,
-        data,
-    })?;
+    let (seqs, _) = sequence_set_step(seq_args!(
+        codes, holes, from_, to, depth, step, gap, categories, data
+    ))?;
     Ok(PySojourn(transiograms_chain::sojourn(
         &seqs,
         self::direction(direction)?,

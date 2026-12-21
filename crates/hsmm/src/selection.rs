@@ -2,11 +2,12 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use transiograms_core::rng::tag;
 use transiograms_core::{Result, Stream, invalid};
-use transiograms_hmm::{Clamp, Family, FitOptions, Hmm, Implementation, Params, Sequence};
+use transiograms_hmm::{
+    Clamp, Family, FitOptions, Hmm, Implementation, Params, Sequence, n_observed,
+};
 
 use crate::duration::DurationFamily;
 use crate::model::Hsmm;
-use transiograms_hmm::n_observed;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Model {
@@ -72,13 +73,7 @@ impl Model {
     fn score(&self, seq: &Sequence) -> Result<f64> {
         match self {
             Model::Hsmm(m) => m.log_likelihood_or_neg_inf(seq, None),
-            Model::Hmm(m) => match m.log_likelihood(seq, None, Implementation::Log) {
-                Ok(v) => Ok(v),
-                Err(transiograms_core::Error::InvalidInput(msg)) if msg.contains("impossible") => {
-                    Ok(f64::NEG_INFINITY)
-                }
-                Err(e) => Err(e),
-            },
+            Model::Hmm(m) => m.log_likelihood_or_neg_inf(seq, None),
         }
     }
 
@@ -132,44 +127,9 @@ fn fit_one(
             Ok(Model::Hsmm(m))
         }
         ModelKind::Hmm => {
-            let none = Params {
-                start: false,
-                transition: false,
-                emission: false,
-                duration: false,
-            };
-            let opts = FitOptions {
-                n_init: 1,
-                init_params: none,
-                ..spec.fit.clone()
-            };
-            let fits: Vec<Result<(Hmm, f64)>> = (0..spec.fit.n_init.max(1))
-                .into_par_iter()
-                .map(|r| {
-                    let mut all = keys.to_vec();
-                    all.push(r as u64);
-                    let mut stream = Stream::new(spec.fit.seed, &all);
-                    let mut hmm = Hmm::initialize(
-                        k,
-                        &spec.family,
-                        data,
-                        clamps,
-                        &spec.fit.priors,
-                        &mut stream,
-                    )?;
-                    let report = hmm.fit(&spec.family, data, clamps, &opts)?;
-                    let last = report.history.last().copied().unwrap_or(f64::NEG_INFINITY);
-                    Ok((hmm, last))
-                })
-                .collect();
-            let mut best: Option<(Hmm, f64)> = None;
-            for f in fits {
-                let (h, obj) = f?;
-                if best.as_ref().is_none_or(|b| obj > b.1) {
-                    best = Some((h, obj));
-                }
-            }
-            Ok(Model::Hmm(best.expect("at least one restart").0))
+            let (m, _) =
+                Hmm::fit_restarts_with_keys(None, k, &spec.family, data, clamps, &spec.fit, keys)?;
+            Ok(Model::Hmm(m))
         }
     }
 }
@@ -196,9 +156,9 @@ pub fn select_states(
         } => m,
         _ => data.iter().map(|s| s.t).max().unwrap_or(1).max(1),
     };
-    let fold_of: Vec<usize> = match spec.cv_folds {
-        Some(0) => Vec::new(),
-        None => (0..n_holes).collect(),
+    let (n_folds, fold_of) = match spec.cv_folds {
+        Some(0) => (0, Vec::new()),
+        None => (n_holes, (0..n_holes).collect()),
         Some(k) => {
             let mut perm: Vec<usize> = (0..n_holes).collect();
             Stream::new(spec.fit.seed, &[tag::FOLD]).shuffle(&mut perm);
@@ -206,13 +166,8 @@ pub fn select_states(
             for (pos, &h) in perm.iter().enumerate() {
                 fold[h] = pos % k;
             }
-            fold
+            (k, fold)
         }
-    };
-    let n_folds = match spec.cv_folds {
-        Some(0) => 0,
-        None => n_holes,
-        Some(k) => k,
     };
     if n_folds > 0 && n_holes < 2 {
         return invalid("cross-validation needs at least two sequences; use cv_folds = Some(0)");
@@ -267,34 +222,37 @@ pub fn select_states(
         })
         .collect();
     let n = n_observed(data);
-    let mut table = SelectionTable {
-        states: spec.states.clone(),
-        log_likelihood: Vec::with_capacity(n_states),
-        n_params: Vec::with_capacity(n_states),
-        n_observations: n,
-        aic: Vec::with_capacity(n_states),
-        bic: Vec::with_capacity(n_states),
-        icl: Vec::with_capacity(n_states),
-        cv_log_likelihood: Vec::with_capacity(n_states),
-        cv_per_step: Vec::with_capacity(n_states),
-    };
     let mut it = results.into_iter();
+    let mut rows = Vec::with_capacity(n_states);
     for _ in 0..n_states {
         let (lnl, ent, np) = it.next().expect("job per state")?;
-        let mut cv = 0.0;
-        for _ in 0..n_folds {
-            cv += it.next().expect("job per fold")?.0;
-        }
-        if n_folds == 0 {
-            cv = f64::NAN;
-        }
-        table.log_likelihood.push(lnl);
-        table.n_params.push(np);
-        table.aic.push(aic(lnl, np));
-        table.bic.push(bic(lnl, np, n));
-        table.icl.push(icl(lnl, np, n, ent));
-        table.cv_log_likelihood.push(cv);
-        table.cv_per_step.push(cv / n as f64);
+        let cv = if n_folds == 0 {
+            f64::NAN
+        } else {
+            let mut s = 0.0;
+            for _ in 0..n_folds {
+                s += it.next().expect("job per fold")?.0;
+            }
+            s
+        };
+        rows.push((
+            lnl,
+            np,
+            aic(lnl, np),
+            bic(lnl, np, n),
+            icl(lnl, np, n, ent),
+            cv,
+        ));
     }
-    Ok(table)
+    Ok(SelectionTable {
+        states: spec.states.clone(),
+        log_likelihood: rows.iter().map(|r| r.0).collect(),
+        n_params: rows.iter().map(|r| r.1).collect(),
+        n_observations: n,
+        aic: rows.iter().map(|r| r.2).collect(),
+        bic: rows.iter().map(|r| r.3).collect(),
+        icl: rows.iter().map(|r| r.4).collect(),
+        cv_log_likelihood: rows.iter().map(|r| r.5).collect(),
+        cv_per_step: rows.iter().map(|r| r.5 / n as f64).collect(),
+    })
 }

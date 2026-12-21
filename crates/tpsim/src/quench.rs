@@ -1,3 +1,4 @@
+use transiograms_core::codes::check_codes;
 use transiograms_core::rng::tag;
 use transiograms_core::{Code, Grid, MISSING, Result, Stream, invalid};
 use transiograms_transiogram::TransitionModel;
@@ -36,6 +37,11 @@ fn neighbour(
 }
 
 impl Counts {
+    #[inline]
+    fn idx(&self, li: usize, a: usize, b: usize) -> usize {
+        (li * self.k + a) * self.k + b
+    }
+
     pub fn new(
         codes: &[Code],
         grid: &Grid,
@@ -49,9 +55,7 @@ impl Counts {
         for &l in lags {
             let t = model.transition(grid.lag(l));
             for j in 0..k {
-                for c in 0..k {
-                    target.push(t[(j, c)]);
-                }
+                target.extend(t.row(j).iter().copied());
             }
         }
         let mut out = Self {
@@ -75,16 +79,17 @@ impl Counts {
         self.rows = vec![0.0; self.lags.len() * k];
         self.n = vec![0.0; k];
         self.total = 0.0;
-        for x in 0..codes.len() {
-            if !active(mask, x) || codes[x] == MISSING {
+        for (x, &code) in codes.iter().enumerate() {
+            if !active(mask, x) || code == MISSING {
                 continue;
             }
-            let a = codes[x] as usize;
+            let a = code as usize;
             self.n[a] += 1.0;
             self.total += 1.0;
             for (li, &l) in self.lags.iter().enumerate() {
                 if let Some(c) = neighbour(codes, grid, mask, x, l) {
-                    self.f[(li * k + a) * k + c as usize] += 1.0;
+                    let i = self.idx(li, a, c as usize);
+                    self.f[i] += 1.0;
                     self.rows[li * k + a] += 1.0;
                 }
             }
@@ -92,15 +97,14 @@ impl Counts {
     }
 
     fn row_cost(&self, li: usize, j: usize) -> f64 {
-        let k = self.k;
-        let n = self.rows[li * k + j];
+        let n = self.rows[li * self.k + j];
         if n == 0.0 {
             return 0.0;
         }
-        (0..k)
+        (0..self.k)
             .map(|c| {
-                let e = self.f[(li * k + j) * k + c] / n - self.target[(li * k + j) * k + c];
-                e * e
+                let i = self.idx(li, j, c);
+                (self.f[i] / n - self.target[i]).powi(2)
             })
             .sum()
     }
@@ -109,18 +113,14 @@ impl Counts {
         if self.total == 0.0 {
             return 0.0;
         }
-        let e = n_j / self.total - self.proportions[j];
-        self.weight * e * e
+        self.weight * (n_j / self.total - self.proportions[j]).powi(2)
     }
 
     pub fn objective(&self) -> f64 {
-        let mut o = 0.0;
-        for li in 0..self.lags.len() {
-            for j in 0..self.k {
-                o += self.row_cost(li, j);
-            }
-        }
-        o + (0..self.k)
+        let lags: f64 = (0..self.lags.len())
+            .flat_map(|li| (0..self.k).map(move |j| self.row_cost(li, j)))
+            .sum();
+        lags + (0..self.k)
             .map(|j| self.proportion_cost(j, self.n[j]))
             .sum::<f64>()
     }
@@ -130,16 +130,16 @@ impl Counts {
         let k = self.k;
         for (li, &(head, tail)) in around.iter().enumerate() {
             if let Some(c) = head {
-                let c = c as usize;
-                self.f[(li * k + a) * k + c] -= sign;
-                self.f[(li * k + b) * k + c] += sign;
+                let (ia, ib) = (self.idx(li, a, c as usize), self.idx(li, b, c as usize));
+                self.f[ia] -= sign;
+                self.f[ib] += sign;
                 self.rows[li * k + a] -= sign;
                 self.rows[li * k + b] += sign;
             }
             if let Some(e) = tail {
-                let e = e as usize;
-                self.f[(li * k + e) * k + a] -= sign;
-                self.f[(li * k + e) * k + b] += sign;
+                let (ia, ib) = (self.idx(li, e as usize, a), self.idx(li, e as usize, b));
+                self.f[ia] -= sign;
+                self.f[ib] += sign;
             }
         }
         self.n[a] -= sign;
@@ -191,29 +191,6 @@ impl Counts {
     }
 }
 
-pub(crate) fn check_codes(
-    codes: &[Code],
-    grid: &Grid,
-    mask: Option<&[bool]>,
-    k: usize,
-) -> Result<()> {
-    if codes.len() != grid.n_cells() {
-        return invalid(format!(
-            "codes have {} values for {} cells",
-            codes.len(),
-            grid.n_cells()
-        ));
-    }
-    crate::check_mask(grid, mask)?;
-    if let Some(x) = (0..codes.len()).find(|&x| codes[x] != MISSING && codes[x] as usize >= k) {
-        return invalid(format!(
-            "code {} at cell {x} is not one of the model's {k} categories",
-            codes[x]
-        ));
-    }
-    Ok(())
-}
-
 /// Sequential, zero temperature; returns the objective after each sweep (index 0 = initial).
 #[allow(clippy::too_many_arguments)]
 pub fn quench(
@@ -227,7 +204,15 @@ pub fn quench(
     realization: u64,
 ) -> Result<Vec<f64>> {
     let k = model.k();
-    check_codes(codes, grid, mask, k)?;
+    if codes.len() != grid.n_cells() {
+        return invalid(format!(
+            "codes have {} values for {} cells",
+            codes.len(),
+            grid.n_cells()
+        ));
+    }
+    grid.check_mask(mask)?;
+    check_codes(codes, k)?;
     crate::check_quench(q)?;
     if frozen.len() != codes.len() {
         return invalid(format!(
@@ -256,13 +241,10 @@ pub fn quench(
         for &x in &order {
             let a = codes[x] as usize;
             counts.around(codes, grid, mask, x, &mut around);
-            let mut best: Option<(usize, f64)> = None;
-            for b in (0..k).filter(|&b| b != a) {
-                let d = counts.delta(&around, a, b);
-                if best.is_none_or(|(_, bd)| d < bd) {
-                    best = Some((b, d));
-                }
-            }
+            let best = (0..k)
+                .filter(|&b| b != a)
+                .map(|b| (b, counts.delta(&around, a, b)))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((b, d)) = best
                 && d < -threshold
             {

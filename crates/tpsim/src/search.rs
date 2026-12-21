@@ -3,8 +3,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use transiograms_core::{Code, Grid, MISSING, Mat};
-use transiograms_transiogram::{Table, TransitionModel};
+use transiograms_core::{Code, Grid, Mat};
+use transiograms_transiogram::{Table, TableSearch, TransitionModel};
 
 /// The offset table with an index for pair lookups; lags outside it fall back to the model.
 pub(crate) struct Neighbourhood<'a> {
@@ -12,6 +12,7 @@ pub(crate) struct Neighbourhood<'a> {
     pub grid: &'a Grid,
     pub table: &'a Table,
     index: HashMap<[i64; 3], usize>,
+    scan: TableSearch<'a>,
 }
 
 impl<'a> Neighbourhood<'a> {
@@ -27,6 +28,7 @@ impl<'a> Neighbourhood<'a> {
             grid,
             table,
             index,
+            scan: TableSearch::new(&table.offsets, grid),
         }
     }
 
@@ -52,40 +54,19 @@ impl<'a> Neighbourhood<'a> {
         out: &mut Vec<([i64; 3], Code)>,
     ) {
         out.clear();
-        if max_data == 0 {
-            return;
-        }
-        let mut per_octant = [0usize; 8];
-        for &d in &self.table.offsets {
-            let Some(other) = self.grid.offset(cell, d) else {
-                continue;
-            };
-            let code = informed[other];
-            if code == MISSING {
-                continue;
-            }
-            if max_per_octant > 0 {
-                let o = octant(d);
-                if per_octant[o] >= max_per_octant {
-                    continue;
-                }
-                per_octant[o] += 1;
-            }
-            out.push((d, code));
-            if out.len() == max_data {
-                break;
-            }
-        }
+        self.scan.scan(
+            self.grid.ijk(cell),
+            informed,
+            max_data,
+            max_per_octant,
+            |_, d, c| out.push((d, c)),
+        );
     }
-}
-
-fn octant(d: [i64; 3]) -> usize {
-    (0..3).fold(0, |o, a| o | (usize::from(d[a] < 0) << a))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use transiograms_transiogram::octant;
 
     #[test]
     fn octants_follow_sign_patterns() {

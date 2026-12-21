@@ -1,8 +1,10 @@
-use transiograms_core::numerics::logsumexp;
+use transiograms_core::numerics::{logsumexp, softmax_in_place};
 use transiograms_core::rng::tag;
 use transiograms_core::{Mat, Result, Stream, invalid, memory};
+use transiograms_hmm::forward_backward::emission_logs;
 use transiograms_hmm::{Clamp, Emission, Sequence};
 
+use crate::duration::ln_mul;
 use crate::model::{Hsmm, Tables};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -18,59 +20,21 @@ pub struct SegmentPosterior {
 /// `(t + 1) x K` matrices alive in one pass: two emission tables, F, S, G, H and gamma.
 const PASS_MATRICES: usize = 7;
 
-/// `(unclamped, clamped)` emission log densities, `t x K`.
-pub(crate) fn log_b(
-    emissions: &[Emission],
-    seq: &Sequence,
-    clamp: Option<&Clamp>,
-) -> Result<(Mat, Mat)> {
-    let k = emissions.len();
-    let (t, d) = (seq.t, seq.d);
-    if t.checked_mul(d) != Some(seq.x.len()) {
-        return invalid(format!(
-            "sequence holds {} values, expected t x d = {t} x {d}",
-            seq.x.len()
-        ));
-    }
-    if emissions[0].dim() != d {
-        return invalid(format!(
-            "sequence has {d} channels, the emissions have {}",
-            emissions[0].dim()
-        ));
-    }
-    let bytes = t
-        .checked_add(1)
-        .and_then(|r| r.checked_mul(k))
-        .and_then(|c| c.checked_mul(PASS_MATRICES * size_of::<f64>()));
-    match bytes {
-        Some(b) => memory::check(b as u64, None, "HSMM pass over the sequence")?,
-        None => return invalid(format!("a sequence of {t} steps overflows usize")),
-    }
-    let lb = Mat::from_fn(t, k, |s, j| {
-        emissions[j].log_density(&seq.x[s * d..(s + 1) * d])
+/// Validated `t x K` emission log densities, `-inf` where `clamp` forbids a state.
+pub(crate) fn log_b(emissions: &[Emission], seq: &Sequence, clamp: Option<&Clamp>) -> Result<Mat> {
+    let bytes = (seq.t as u64).checked_add(1).and_then(|r| {
+        memory::product(&[
+            r,
+            emissions.len() as u64,
+            (PASS_MATRICES * size_of::<f64>()) as u64,
+        ])
     });
-    let mut clamped = lb.clone();
-    if let Some(c) = clamp {
-        if c.k != k || c.allowed.len() != t * k {
-            return invalid(format!(
-                "clamp must be {t} x {k}, not {} values for {} states",
-                c.allowed.len(),
-                c.k
-            ));
-        }
-        for s in 0..t {
-            for j in 0..k {
-                if !c.allowed[s * k + j] {
-                    clamped[(s, j)] = f64::NEG_INFINITY;
-                }
-            }
-        }
-    }
-    Ok((lb, clamped))
+    memory::check_opt(bytes, None, "HSMM pass over the sequence")?;
+    emission_logs(emissions, seq, clamp)
 }
 
 /// Right censoring: the segment ending at the last step weighs `D_j(u)` instead of `d_j(u)`.
-fn log_w(tab: &Tables, j: usize, u: usize, end: usize, t_len: usize) -> f64 {
+pub(crate) fn log_w(tab: &Tables, j: usize, u: usize, end: usize, t_len: usize) -> f64 {
     if end == t_len {
         tab.log_dd[j][u - 1]
     } else {
@@ -188,10 +152,6 @@ pub(crate) fn backward(tab: &Tables, lb: &Mat) -> (Mat, Mat) {
     (g, h)
 }
 
-fn xlogy(x: f64, y: f64) -> f64 {
-    if x == 0.0 { 0.0 } else { x * y }
-}
-
 pub(crate) fn impossible<T>(seq_index: Option<usize>, step: usize) -> Result<T> {
     match seq_index {
         Some(n) => invalid(format!(
@@ -233,7 +193,7 @@ pub(crate) fn posterior_core(
         .collect();
     let mut joint = 0.0;
     for j in 0..k {
-        joint += xlogy(start[j], tab.log_pi[j]);
+        joint += ln_mul(start[j], tab.log_pi[j]);
     }
     for t in 1..=t_len {
         for j in 0..k {
@@ -275,7 +235,7 @@ pub(crate) fn posterior_core(
     }
     for i in 0..k {
         for j in 0..k {
-            joint += xlogy(xi_sum[(i, j)], tab.log_p[(i, j)]);
+            joint += ln_mul(xi_sum[(i, j)], tab.log_p[(i, j)]);
         }
     }
     // gamma_t = gamma_{t-1} + Start_t - End_{t-1}: occupancy from segment starts and ends.
@@ -306,9 +266,8 @@ pub(crate) fn posterior_core(
     })
 }
 
-fn draw_log(weights: &[f64], stream: &mut Stream) -> usize {
-    let m = weights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let w: Vec<f64> = weights.iter().map(|x| (x - m).exp()).collect();
+fn draw_log(mut w: Vec<f64>, stream: &mut Stream) -> usize {
+    softmax_in_place(&mut w);
     stream.categorical(&w)
 }
 
@@ -331,7 +290,7 @@ pub(crate) fn sample_posterior_core(
             continue;
         }
         let mut t = t_len;
-        let mut j = draw_log(&fw.f.row(t_len).iter().copied().collect::<Vec<_>>(), stream);
+        let mut j = draw_log(fw.f.row(t_len).iter().copied().collect(), stream);
         loop {
             let mut weights = Vec::with_capacity(t.min(tab.m(j)));
             let mut e = 0.0;
@@ -339,16 +298,14 @@ pub(crate) fn sample_posterior_core(
                 e += lb[(t - u, j)];
                 weights.push(fw.s[(t - u, j)] + log_w(tab, j, u, t, t_len) + e);
             }
-            let u = draw_log(&weights, stream) + 1;
-            for p in &mut path[t - u..t] {
-                *p = j as u32;
-            }
+            let u = draw_log(weights, stream) + 1;
+            path[t - u..t].fill(j as u32);
             t -= u;
             if t == 0 {
                 break;
             }
             let prev: Vec<f64> = (0..k).map(|i| fw.f[(t, i)] + tab.log_p[(i, j)]).collect();
-            j = draw_log(&prev, stream);
+            j = draw_log(prev, stream);
         }
         out.push(path);
     }
@@ -358,12 +315,12 @@ pub(crate) fn sample_posterior_core(
 impl Hsmm {
     pub fn log_likelihood(&self, seq: &Sequence, clamp: Option<&Clamp>) -> Result<f64> {
         self.validate()?;
-        let lnl = self.log_likelihood_or_neg_inf(seq, clamp)?;
-        if lnl == f64::NEG_INFINITY {
-            let (_, lb) = log_b(&self.emissions, seq, clamp)?;
-            return impossible(None, forward(&self.tables(), &lb).dead.unwrap_or(0));
+        let lb = log_b(&self.emissions, seq, clamp)?;
+        let fw = forward(&self.tables(), &lb);
+        if fw.log_likelihood == f64::NEG_INFINITY {
+            return impossible(None, fw.dead.unwrap_or(0));
         }
-        Ok(lnl)
+        Ok(fw.log_likelihood)
     }
 
     /// As `log_likelihood`, but an impossible sequence scores `-inf` instead of raising.
@@ -372,14 +329,14 @@ impl Hsmm {
         seq: &Sequence,
         clamp: Option<&Clamp>,
     ) -> Result<f64> {
-        let (_, lb) = log_b(&self.emissions, seq, clamp)?;
+        let lb = log_b(&self.emissions, seq, clamp)?;
         Ok(forward(&self.tables(), &lb).log_likelihood)
     }
 
     pub fn posterior(&self, seq: &Sequence, clamp: Option<&Clamp>) -> Result<SegmentPosterior> {
         self.validate()?;
-        let (free, lb) = log_b(&self.emissions, seq, clamp)?;
-        posterior_core(&self.tables(), &lb, &free, None)
+        let lb = log_b(&self.emissions, seq, clamp)?;
+        posterior_core(&self.tables(), &lb, &lb, None)
     }
 
     pub fn sample_posterior(
@@ -391,21 +348,11 @@ impl Hsmm {
         index: u64,
     ) -> Result<Vec<Vec<u32>>> {
         self.validate()?;
-        let (_, lb) = log_b(&self.emissions, seq, clamp)?;
-        let bytes = seq
-            .t
-            .checked_mul(size_of::<u32>())
-            .and_then(|b| b.checked_add(size_of::<Vec<u32>>()))
-            .and_then(|b| b.checked_mul(n));
-        match bytes {
-            Some(b) => memory::check(b as u64, None, &format!("{n} posterior paths"))?,
-            None => {
-                return invalid(format!(
-                    "{n} posterior paths of {} steps overflow usize",
-                    seq.t
-                ));
-            }
-        }
+        let lb = log_b(&self.emissions, seq, clamp)?;
+        let bytes = memory::product(&[seq.t as u64, size_of::<u32>() as u64])
+            .and_then(|b| memory::sum(&[b, size_of::<Vec<u32>>() as u64]))
+            .and_then(|b| memory::product(&[b, n as u64]));
+        memory::check_opt(bytes, None, &format!("{n} posterior paths"))?;
         let mut stream = Stream::new(seed, &[tag::SAMPLE, index]);
         sample_posterior_core(&self.tables(), &lb, n, &mut stream)
     }

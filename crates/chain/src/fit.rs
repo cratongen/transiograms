@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 use transiograms_core::{
     Code, Direction, EmptyRow, Mat, Projection, RateMatrix, Result, SequenceSet, TransitionMatrix,
+    error::{check_non_negative, check_positive},
     invalid,
-    numerics::{components, gth_stationary},
+    matrix::normalise_rows,
+    numerics::{components, fundamental_matrix, gth_stationary},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -65,7 +67,7 @@ pub struct MarkovChain {
 /// Code sequences whose consecutive entries are the transitions the options count: bed codes for
 /// Embedded (merged unless `self_transitions`), sampled codes for Fixed.
 pub(crate) fn sequences(seqs: &SequenceSet, opts: &FitOptions) -> Result<Vec<Vec<Code>>> {
-    check_gap(opts.gap)?;
+    check_non_negative(opts.gap, "gap")?;
     match opts.kind {
         Kind::Embedded => Ok(seqs
             .beds(opts.direction, opts.gap, !opts.self_transitions)
@@ -79,25 +81,22 @@ pub(crate) fn sequences(seqs: &SequenceSet, opts: &FitOptions) -> Result<Vec<Vec
     }
 }
 
-pub(crate) fn tally(sequences: &[Vec<Code>], m: usize) -> Mat {
+fn tally_by<T>(seqs: &[Vec<T>], m: usize, code: impl Fn(&T) -> Code) -> Mat {
     let mut c = Mat::zeros(m, m);
-    for s in sequences {
+    for s in seqs {
         for w in s.windows(2) {
-            c[(w[0] as usize, w[1] as usize)] += 1.0;
+            c[(code(&w[0]) as usize, code(&w[1]) as usize)] += 1.0;
         }
     }
     c
 }
 
-pub(crate) fn embedded_fit(opts: &FitOptions) -> bool {
-    matches!(opts.kind, Kind::Embedded) && !opts.self_transitions
+pub(crate) fn tally(sequences: &[Vec<Code>], m: usize) -> Mat {
+    tally_by(sequences, m, |&c| c)
 }
 
-fn check_gap(gap: f64) -> Result<()> {
-    if !(gap >= 0.0 && gap.is_finite()) {
-        return invalid(format!("gap must be finite and >= 0, got {gap}"));
-    }
-    Ok(())
+pub(crate) fn embedded_fit(opts: &FitOptions) -> bool {
+    matches!(opts.kind, Kind::Embedded) && !opts.self_transitions
 }
 
 fn check_k(k: usize) -> Result<()> {
@@ -109,31 +108,19 @@ fn check_k(k: usize) -> Result<()> {
     Ok(())
 }
 
-fn check_step(step: f64) -> Result<()> {
-    if !(step > 0.0 && step.is_finite()) {
-        return invalid(format!("step must be positive and finite, got {step}"));
-    }
-    Ok(())
-}
-
 /// Rows renormalised so they sum to 1 within rounding before validation.
 pub(crate) fn stochastic(mut p: Mat) -> Result<TransitionMatrix> {
-    for i in 0..p.nrows() {
-        p.row_mut(i).iter_mut().for_each(|v| *v = v.clamp(0.0, 1.0));
-        let s: f64 = p.row(i).sum();
-        if s > 0.0 {
-            p.row_mut(i).iter_mut().for_each(|v| *v /= s);
-        }
-    }
+    p.iter_mut().for_each(|v| *v = v.clamp(0.0, 1.0));
+    normalise_rows(&mut p);
     TransitionMatrix::new(p)
 }
 
 /// Stationary law of `p` when it has one closed class; transient categories get 0. Several
 /// closed classes raise as `TransitionMatrix::stationary`.
-pub(crate) fn stationary(p: &TransitionMatrix) -> Result<Vec<f64>> {
+fn stationary(p: &TransitionMatrix) -> Result<Vec<f64>> {
     let (m, k) = (p.matrix(), p.k());
     let classes = components(m);
-    let closed: Vec<&Vec<usize>> = classes
+    let closed: Vec<_> = classes
         .iter()
         .filter(|c| {
             c.iter()
@@ -148,22 +135,17 @@ pub(crate) fn stationary(p: &TransitionMatrix) -> Result<Vec<f64>> {
     }
     let x = gth_stationary(&Mat::from_fn(c.len(), c.len(), |a, b| m[(c[a], c[b])]))?;
     let mut out = vec![0.0; k];
-    for (a, &i) in c.iter().enumerate() {
-        out[i] = x[a];
-    }
+    c.iter().enumerate().for_each(|(a, &i)| out[i] = x[a]);
     Ok(out)
 }
 
 /// `p_ij / (1 - p_ii)` with a zero diagonal; a row with `p_ii = 1` raises.
 fn embedded_of(p: &TransitionMatrix) -> Result<TransitionMatrix> {
-    let m = p.matrix();
-    let k = p.k();
-    for i in 0..k {
-        if m[(i, i)] >= 1.0 {
-            return invalid(format!(
-                "category {i} never leaves (p_ii = 1): the chain is reducible"
-            ));
-        }
+    let (m, k) = (p.matrix(), p.k());
+    if let Some(i) = (0..k).find(|&i| m[(i, i)] >= 1.0) {
+        return invalid(format!(
+            "category {i} never leaves (p_ii = 1): the chain is reducible"
+        ));
     }
     stochastic(Mat::from_fn(k, k, |i, j| {
         if i == j {
@@ -175,24 +157,54 @@ fn embedded_of(p: &TransitionMatrix) -> Result<TransitionMatrix> {
 }
 
 impl MarkovChain {
+    fn base(
+        kind: Kind,
+        direction: Direction,
+        transition: TransitionMatrix,
+        proportions: Vec<f64>,
+        bed_frequencies: Vec<f64>,
+    ) -> Self {
+        Self {
+            kind,
+            direction,
+            counts: None,
+            exposure: None,
+            transition,
+            generator: None,
+            proportions,
+            mean_lengths: None,
+            bed_frequencies,
+            projection: None,
+            self_transitions: false,
+        }
+    }
+
+    fn with_generator(
+        kind: Kind,
+        direction: Direction,
+        transition: TransitionMatrix,
+        q: RateMatrix,
+    ) -> Result<Self> {
+        let bed_frequencies = transition.stationary()?;
+        let mut chain = Self::base(
+            kind,
+            direction,
+            transition,
+            q.stationary()?,
+            bed_frequencies,
+        );
+        chain.mean_lengths = Some(q.mean_lengths());
+        chain.generator = Some(q);
+        Ok(chain)
+    }
+
     pub fn fit(seqs: &SequenceSet, opts: &FitOptions) -> Result<Self> {
         let m = seqs.n_categories;
         check_k(m)?;
-        if !(opts.pseudocount >= 0.0 && opts.pseudocount.is_finite()) {
-            return invalid(format!(
-                "pseudocount must be finite and >= 0, got {}",
-                opts.pseudocount
-            ));
-        }
-        let counts = tally(&sequences(seqs, opts)?, m);
+        check_non_negative(opts.pseudocount, "pseudocount")?;
         match opts.kind {
             Kind::Embedded => {
-                let transition = TransitionMatrix::from_counts(
-                    &counts,
-                    opts.pseudocount,
-                    !opts.self_transitions,
-                    opts.on_empty_row,
-                )?;
+                check_non_negative(opts.gap, "gap")?;
                 let merged = seqs.beds(opts.direction, opts.gap, true);
                 let mut exposure = vec![0.0; m];
                 for bed in merged.iter().flatten() {
@@ -203,52 +215,41 @@ impl MarkovChain {
                         "category {j} is absent from the data; give data for every category or fewer categories"
                     ));
                 }
-                let contacts: Vec<Vec<Code>> = merged
-                    .iter()
-                    .map(|beds| beds.iter().map(|b| b.code).collect())
-                    .collect();
-                let n = tally(&contacts, m);
                 let a = opts.pseudocount;
-                let mut q = Mat::zeros(m, m);
-                for j in 0..m {
-                    let exits: f64 = n.row(j).sum();
-                    if exits == 0.0 && a == 0.0 {
-                        match opts.on_empty_row {
-                            EmptyRow::Raise => {
-                                return invalid(format!(
-                                    "category {j} has no transitions; pass on_empty_row=\"uniform\" or a pseudocount"
-                                ));
-                            }
-                            EmptyRow::Uniform => {
-                                (0..m)
-                                    .filter(|&k| k != j)
-                                    .for_each(|k| q[(j, k)] = 1.0 / ((m - 1) as f64 * exposure[j]));
-                            }
-                        }
-                    } else {
-                        (0..m)
-                            .filter(|&k| k != j)
-                            .for_each(|k| q[(j, k)] = (n[(j, k)] + a) / exposure[j]);
-                    }
-                    q[(j, j)] = -(0..m).filter(|&k| k != j).map(|k| q[(j, k)]).sum::<f64>();
-                }
-                let generator = RateMatrix::new(q)?;
-                Ok(Self {
-                    kind: Kind::Embedded,
-                    direction: opts.direction,
-                    proportions: generator.stationary()?,
-                    mean_lengths: Some(generator.mean_lengths()),
-                    bed_frequencies: transition.stationary()?,
-                    counts: Some(counts),
-                    exposure: Some(exposure),
-                    transition,
-                    generator: Some(generator),
-                    projection: None,
-                    self_transitions: opts.self_transitions,
-                })
+                let merged_counts = tally_by(&merged, m, |b| b.code);
+                let counts = opts
+                    .self_transitions
+                    .then(|| tally_by(&seqs.beds(opts.direction, opts.gap, false), m, |b| b.code));
+                let transition = TransitionMatrix::from_counts(
+                    counts.as_ref().unwrap_or(&merged_counts),
+                    a,
+                    !opts.self_transitions,
+                    opts.on_empty_row,
+                )?;
+                let pi_merged = opts
+                    .self_transitions
+                    .then(|| {
+                        TransitionMatrix::from_counts(&merged_counts, a, true, opts.on_empty_row)
+                    })
+                    .transpose()?;
+                let pi = pi_merged.as_ref().unwrap_or(&transition);
+                let lengths: Vec<f64> = (0..m)
+                    .map(|j| {
+                        let total = merged_counts.row(j).sum() + (m - 1) as f64 * a;
+                        exposure[j] / if total > 0.0 { total } else { 1.0 }
+                    })
+                    .collect();
+                let generator = RateMatrix::from_embedded(pi, &lengths)?;
+                let mut chain =
+                    Self::with_generator(Kind::Embedded, opts.direction, transition, generator)?;
+                chain.counts = Some(counts.unwrap_or(merged_counts));
+                chain.exposure = Some(exposure);
+                chain.self_transitions = opts.self_transitions;
+                Ok(chain)
             }
             Kind::Fixed { step } => {
-                check_step(step)?;
+                check_positive(step, "step")?;
+                let counts = tally(&sequences(seqs, opts)?, m);
                 let transition = TransitionMatrix::from_counts(
                     &counts,
                     opts.pseudocount,
@@ -259,7 +260,9 @@ impl MarkovChain {
                 chain.counts = Some(counts);
                 Ok(chain)
             }
-            Kind::Continuous => unreachable!("sequences rejects Continuous"),
+            Kind::Continuous => invalid(
+                "kind Continuous is only for chains built from rates; fit Embedded or Fixed",
+            ),
         }
     }
 
@@ -269,23 +272,19 @@ impl MarkovChain {
         let mean_lengths = (0..p.k())
             .map(|i| step / (1.0 - p.matrix()[(i, i)]))
             .collect();
-        let (generator, projection) = match RateMatrix::from_transition(&p, step) {
-            Ok((q, pr)) => (Some(q), Some(pr)),
-            Err(_) => (None, None),
-        };
-        Ok(Self {
-            kind: Kind::Fixed { step },
+        let (generator, projection) = RateMatrix::from_transition(&p, step)
+            .map_or((None, None), |(q, pr)| (Some(q), Some(pr)));
+        let mut chain = Self::base(
+            Kind::Fixed { step },
             direction,
-            counts: None,
-            exposure: None,
-            transition: p,
-            generator,
+            p,
             proportions,
-            mean_lengths: Some(mean_lengths),
             bed_frequencies,
-            projection,
-            self_transitions: false,
-        })
+        );
+        chain.generator = generator;
+        chain.mean_lengths = Some(mean_lengths);
+        chain.projection = projection;
+        Ok(chain)
     }
 
     /// Embedded without mean lengths: no generator, and `proportions` equal the bed frequencies
@@ -300,7 +299,7 @@ impl MarkovChain {
         check_k(p.k())?;
         match kind {
             Kind::Fixed { step } => {
-                check_step(step)?;
+                check_positive(step, "step")?;
                 if mean_lengths.is_some() {
                     return invalid(
                         "a fixed chain takes no mean_lengths: they follow from the diagonal of P",
@@ -317,9 +316,7 @@ impl MarkovChain {
                 match mean_lengths {
                     Some(l) => {
                         let q = RateMatrix::from_embedded(&p, &l)?;
-                        let mut chain = Self::from_rates(q, direction)?;
-                        chain.kind = kind;
-                        chain.transition = p;
+                        let mut chain = Self::with_generator(kind, direction, p, q)?;
                         chain.mean_lengths = Some(l);
                         Ok(chain)
                     }
@@ -328,19 +325,7 @@ impl MarkovChain {
                     }
                     None => {
                         let nu = p.stationary()?;
-                        Ok(Self {
-                            kind,
-                            direction,
-                            counts: None,
-                            exposure: None,
-                            transition: p,
-                            generator: None,
-                            proportions: nu.clone(),
-                            mean_lengths: None,
-                            bed_frequencies: nu,
-                            projection: None,
-                            self_transitions: false,
-                        })
+                        Ok(Self::base(kind, direction, p, nu.clone(), nu))
                     }
                 }
             }
@@ -351,19 +336,7 @@ impl MarkovChain {
     pub fn from_rates(q: RateMatrix, direction: Direction) -> Result<Self> {
         check_k(q.k())?;
         let transition = stochastic(q.embedded().matrix().clone())?;
-        Ok(Self {
-            kind: Kind::Continuous,
-            direction,
-            counts: None,
-            exposure: None,
-            proportions: q.stationary()?,
-            mean_lengths: Some(q.mean_lengths()),
-            bed_frequencies: transition.stationary()?,
-            transition,
-            generator: Some(q),
-            projection: None,
-            self_transitions: false,
-        })
+        Self::with_generator(Kind::Continuous, direction, transition, q)
     }
 
     /// Embedded given: `RateMatrix::from_partial` with `partial_ij = pi_ij / L_i` (i != q);
@@ -378,63 +351,8 @@ impl MarkovChain {
         symmetric: bool,
         direction: Direction,
     ) -> Result<Self> {
-        let k = p.len();
-        check_k(k)?;
-        if mean_lengths.len() != k {
-            return invalid(format!(
-                "give {k} mean lengths, one per proportion, not {}",
-                mean_lengths.len()
-            ));
-        }
-        let q = match embedded {
-            None => RateMatrix::max_entropy(p, mean_lengths)?,
-            Some(pi) => {
-                if pi.nrows() != k || pi.ncols() != k {
-                    return invalid(format!(
-                        "embedded must be {k}x{k}, got {}x{}",
-                        pi.nrows(),
-                        pi.ncols()
-                    ));
-                }
-                if background >= k {
-                    return invalid(format!("background {background} is not a category of {k}"));
-                }
-                if let Some(i) = p.iter().position(|&v| !(v > 0.0 && v.is_finite())) {
-                    return invalid(format!("proportion {i} = {} must be positive", p[i]));
-                }
-                let mut partial = Mat::zeros(k, k);
-                for i in (0..k).filter(|&i| i != background) {
-                    let l = mean_lengths[i];
-                    if !(l > 0.0 && l.is_finite()) {
-                        return invalid(format!(
-                            "mean length {i} = {l} must be positive and finite"
-                        ));
-                    }
-                    partial[(i, i)] = -1.0 / l;
-                }
-                for i in (0..k).filter(|&i| i != background) {
-                    for j in (0..k).filter(|&j| j != background && j != i) {
-                        let v = pi[(i, j)];
-                        if !(0.0..=1.0).contains(&v) {
-                            return invalid(format!(
-                                "embedded entry ({i}, {j}) = {v} is outside [0, 1]"
-                            ));
-                        }
-                        if !symmetric || i < j {
-                            partial[(i, j)] = v / mean_lengths[i];
-                        }
-                    }
-                }
-                if symmetric {
-                    for i in (0..k).filter(|&i| i != background) {
-                        for j in (0..i).filter(|&j| j != background) {
-                            partial[(i, j)] = p[j] * partial[(j, i)] / p[i];
-                        }
-                    }
-                }
-                RateMatrix::from_partial(&partial, p, background)?
-            }
-        };
+        check_k(p.len())?;
+        let q = RateMatrix::from_geology_axis(p, mean_lengths, embedded, background, symmetric)?;
         Self::from_rates(q, direction)
     }
 
@@ -445,9 +363,7 @@ impl MarkovChain {
     /// Fixed chains return `P^n` when `h = n step` (within `1e-9 step`); otherwise the generator's
     /// `exp(Q h)`.
     pub fn transition_at(&self, h: f64) -> Result<TransitionMatrix> {
-        if !(h >= 0.0 && h.is_finite()) {
-            return invalid(format!("h must be finite and >= 0, got {h}"));
-        }
+        check_non_negative(h, "h")?;
         if let Kind::Fixed { step } = self.kind {
             let n = (h / step).round();
             if (h - n * step).abs() <= 1e-9 * step {
@@ -472,7 +388,7 @@ impl MarkovChain {
             return invalid("n_steps must be at least 1");
         }
         let pi = stationary(&self.transition)?;
-        let z = transiograms_core::numerics::fundamental_matrix(self.transition.matrix(), &pi)?;
+        let z = fundamental_matrix(self.transition.matrix(), &pi)?;
         Ok((0..self.k())
             .map(|k| {
                 (pi[k] * (2.0 * z[(k, k)] - 1.0 - pi[k]) / n_steps as f64)

@@ -4,6 +4,7 @@ use std::mem::size_of;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use transiograms_core::codes::check_codes;
+use transiograms_core::error::check_positive;
 use transiograms_core::{
     Code, Direction, Grid, MISSING, Mat, Result, Run, SequenceSet, invalid, memory,
 };
@@ -135,13 +136,13 @@ struct Cone {
 
 impl Cone {
     fn new(direction: [f64; 2], spec: &PairSpec) -> Self {
-        let [a, d] = direction.map(f64::to_radians);
+        let [(sin_a, cos_a), (sin_d, cos_d)] = direction.map(|v| v.to_radians().sin_cos());
         Self {
-            u: [a.sin() * d.cos(), a.cos() * d.cos(), -d.sin()],
-            sin_a: a.sin(),
-            cos_a: a.cos(),
-            sin_d: d.sin(),
-            cos_d: d.cos(),
+            u: [sin_a * cos_d, cos_a * cos_d, -sin_d],
+            sin_a,
+            cos_a,
+            sin_d,
+            cos_d,
             cos_tol: spec.angle_tolerance.to_radians().cos(),
             bandwidth: spec.bandwidth,
             vertical_bandwidth: spec.vertical_bandwidth,
@@ -161,32 +162,24 @@ impl Cone {
 }
 
 fn check_spec(spec: &PairSpec) -> Result<()> {
-    if !(spec.lag > 0.0 && spec.lag.is_finite()) {
-        return invalid(format!("lag must be positive and finite, got {}", spec.lag));
-    }
+    check_positive(spec.lag, "lag")?;
     if spec.n_lags == 0 {
         return invalid("n_lags must be at least 1");
     }
-    if !(spec.lag_tolerance > 0.0 && spec.lag_tolerance.is_finite()) {
-        return invalid(format!(
-            "lag_tolerance must be positive and finite, got {}",
-            spec.lag_tolerance
-        ));
-    }
+    check_positive(spec.lag_tolerance, "lag_tolerance")?;
     if !(spec.angle_tolerance > 0.0 && spec.angle_tolerance <= 90.0) {
         return invalid(format!(
             "angle_tolerance must be in (0, 90] degrees, got {}",
             spec.angle_tolerance
         ));
     }
-    if spec.bandwidth.is_nan() || spec.bandwidth < 0.0 {
-        return invalid(format!("bandwidth must be >= 0, got {}", spec.bandwidth));
-    }
-    if spec.vertical_bandwidth.is_nan() || spec.vertical_bandwidth < 0.0 {
-        return invalid(format!(
-            "vertical_bandwidth must be >= 0, got {}",
-            spec.vertical_bandwidth
-        ));
+    for (v, name) in [
+        (spec.bandwidth, "bandwidth"),
+        (spec.vertical_bandwidth, "vertical_bandwidth"),
+    ] {
+        if v.is_nan() || v < 0.0 {
+            return invalid(format!("{name} must be >= 0, got {v}"));
+        }
     }
     if let Some(d) = spec.direction
         && d.iter().any(|v| !v.is_finite())
@@ -363,8 +356,8 @@ pub fn downhole(
     if lags.is_empty() {
         return invalid("give at least one lag");
     }
-    if let Some(h) = lags.iter().find(|h| !(**h > 0.0 && h.is_finite())) {
-        return invalid(format!("lags must be positive and finite, got {h}"));
+    for &h in lags {
+        check_positive(h, "lag")?;
     }
     if gap.is_nan() || gap < 0.0 {
         return invalid(format!("gap must be >= 0, got {gap}"));
@@ -397,11 +390,7 @@ pub fn on_grid(
     if codes.len() != n {
         return invalid(format!("{} codes for {n} cells", codes.len()));
     }
-    if let Some(m) = mask
-        && m.len() != n
-    {
-        return invalid(format!("mask has {} values for {n} cells", m.len()));
-    }
+    grid.check_mask(mask)?;
     if offset == [0; 3] {
         return invalid("offset must be non-zero");
     }

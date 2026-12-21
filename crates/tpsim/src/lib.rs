@@ -10,7 +10,8 @@ pub use cokriging::{cokrige, correct, predict};
 pub use quench::{objective, quench, quench_lags};
 pub use sis::simulate;
 
-use transiograms_core::{Code, Grid, Mat, Result, Snapped, invalid, memory};
+use transiograms_core::error::{check_non_negative, check_unit_oc};
+use transiograms_core::{Code, Error, Grid, Result, Snapped, invalid, memory};
 use transiograms_transiogram::{Table, TransitionModel};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,53 +72,23 @@ pub(crate) fn check_inputs(
     opts: &Options,
 ) -> Result<usize> {
     let k = model.k();
-    let n_cells = grid.n_cells();
-    check_mask(grid, mask)?;
-    if hard.cells.len() != hard.codes.len() {
-        return invalid(format!(
-            "hard data have {} cells and {} codes; give one code per cell",
-            hard.cells.len(),
-            hard.codes.len()
-        ));
-    }
-    for (&cell, &code) in hard.cells.iter().zip(&hard.codes) {
-        if cell >= n_cells {
-            return invalid(format!(
-                "hard cell {cell} is outside the grid of {n_cells} cells"
-            ));
+    grid.check_mask(mask)?;
+    hard.validate(grid, mask, k, false).map_err(|e| {
+        if let Error::InvalidInput(ref m) = e
+            && let Some(cell) = m.strip_prefix("duplicate hard cell ")
+        {
+            Error::InvalidInput(format!(
+                "hard cell {cell} appears more than once; give each cell one code"
+            ))
+        } else {
+            e
         }
-        if code as usize >= k {
-            return invalid(format!(
-                "hard code {code} at cell {cell} is not one of the model's {k} categories"
-            ));
-        }
-        if mask.is_some_and(|m| !m[cell]) {
-            return invalid(format!("hard cell {cell} lies outside the mask"));
-        }
-    }
-    let mut sorted = hard.cells.clone();
-    sorted.sort_unstable();
-    if let Some(w) = sorted.windows(2).find(|w| w[0] == w[1]) {
-        return invalid(format!(
-            "hard cell {} appears more than once; give each cell one code",
-            w[0]
-        ));
-    }
+    })?;
     if !opts.max_data.is_multiple_of(2) {
         return invalid(format!("max_data must be even, got {}", opts.max_data));
     }
-    if !(opts.closeness_limit > 0.0 && opts.closeness_limit <= 1.0) {
-        return invalid(format!(
-            "closeness_limit must lie in (0, 1], got {}",
-            opts.closeness_limit
-        ));
-    }
-    if !(opts.svd_cutoff.is_finite() && opts.svd_cutoff >= 0.0) {
-        return invalid(format!(
-            "svd_cutoff must be finite and non-negative, got {}",
-            opts.svd_cutoff
-        ));
-    }
+    check_unit_oc(opts.closeness_limit, "closeness_limit")?;
+    check_non_negative(opts.svd_cutoff, "svd_cutoff")?;
     if let Some(q) = &opts.quench {
         check_quench(q)?;
     }
@@ -133,19 +104,6 @@ pub(crate) fn system_bytes(n: usize, k: usize) -> u64 {
         .saturating_add(m.saturating_mul(16 * (k as u64 + 1) * 8))
         .saturating_add((n as u64).saturating_mul(size_of::<([i64; 3], Code)>() as u64))
         .saturating_add(1 << 12)
-}
-
-fn table_bytes(t: &Table) -> u64 {
-    let mat = size_of::<Mat>();
-    let bytes = t.offsets.capacity() * size_of::<[i64; 3]>()
-        + t.closeness.capacity() * size_of::<f64>()
-        + t.transition.capacity() * mat
-        + t.transition
-            .iter()
-            .map(|m| m.len() * size_of::<f64>())
-            .sum::<usize>();
-    let buckets = (t.offsets.len() * 8 / 7 + 1).next_power_of_two().max(8);
-    (bytes + buckets * (size_of::<([i64; 3], usize)>() + 1) + 64) as u64
 }
 
 /// The search table, built within what `held` bytes leave of `budget`, and `max_data` capped at
@@ -164,40 +122,19 @@ pub(crate) fn search_table(
         budget.map(|b| b.saturating_sub(held)),
     )?;
     let n = opts.max_data.min(table.offsets.len());
+    let buckets = (table.offsets.len() * 8 / 7 + 1).next_power_of_two().max(8);
+    let index_bytes = (buckets * (size_of::<([i64; 3], usize)>() + 1) + 64) as u64;
     let threads = rayon::current_num_threads() as u64;
     let needed = held
-        .saturating_add(table_bytes(&table))
+        .saturating_add(table.bytes())
+        .saturating_add(index_bytes)
         .saturating_add(threads.saturating_mul(system_bytes(n, model.k())));
     memory::check(needed, budget, "tpsim search table and cokriging systems")?;
     Ok((table, n))
 }
 
-pub(crate) fn check_mask(grid: &Grid, mask: Option<&[bool]>) -> Result<()> {
-    match mask {
-        Some(m) if m.len() != grid.n_cells() => invalid(format!(
-            "mask has {} values for {} cells",
-            m.len(),
-            grid.n_cells()
-        )),
-        _ => Ok(()),
-    }
-}
-
 pub(crate) fn check_quench(q: &QuenchOptions) -> Result<()> {
-    if !(q.limit > 0.0 && q.limit <= 1.0) {
-        return invalid(format!("quench limit must lie in (0, 1], got {}", q.limit));
-    }
-    if !(q.tol.is_finite() && q.tol >= 0.0) {
-        return invalid(format!(
-            "quench tol must be finite and non-negative, got {}",
-            q.tol
-        ));
-    }
-    if !(q.proportion_weight.is_finite() && q.proportion_weight >= 0.0) {
-        return invalid(format!(
-            "proportion_weight must be finite and non-negative, got {}",
-            q.proportion_weight
-        ));
-    }
-    Ok(())
+    check_unit_oc(q.limit, "quench limit")?;
+    check_non_negative(q.tol, "quench tol")?;
+    check_non_negative(q.proportion_weight, "proportion_weight")
 }

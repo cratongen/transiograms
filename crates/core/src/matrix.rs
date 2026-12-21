@@ -200,11 +200,7 @@ pub struct RateMatrix {
     q: Mat,
 }
 
-fn max_abs(m: &Mat) -> f64 {
-    m.iter().fold(0.0, |a, v| a.max(v.abs()))
-}
-
-fn check_probabilities(p: &[f64], k: usize) -> Result<()> {
+pub fn check_probabilities(p: &[f64], k: usize) -> Result<()> {
     if p.len() != k {
         return invalid(format!("give {k} proportions, not {}", p.len()));
     }
@@ -216,6 +212,25 @@ fn check_probabilities(p: &[f64], k: usize) -> Result<()> {
         return invalid(format!("proportions sum to {sum}, not 1"));
     }
     Ok(())
+}
+
+/// Divides each row with positive sum by its sum.
+pub fn normalise_rows(m: &mut Mat) {
+    for mut row in m.row_iter_mut() {
+        let sum: f64 = row.iter().sum();
+        if sum > 0.0 {
+            row /= sum;
+        }
+    }
+}
+
+fn scale_off_diag_row(m: &mut Mat, i: usize, target: f64) {
+    let k = m.ncols();
+    let off: f64 = (0..k).filter(|&j| j != i).map(|j| m[(i, j)]).sum();
+    if off > 0.0 {
+        let f = target / off;
+        (0..k).filter(|&j| j != i).for_each(|j| m[(i, j)] *= f);
+    }
 }
 
 fn check_lengths(l: &[f64], k: usize) -> Result<()> {
@@ -235,7 +250,14 @@ impl RateMatrix {
     /// Off-diagonals >= 0, diagonals < 0, rows summing to 0 within `ROW_TOL * max|q|`.
     /// A single category has the generator `[[0]]`.
     pub fn new(q: Mat) -> Result<Self> {
-        check_square(&q, "rate matrix")?;
+        let r = Self { q };
+        r.validate()?;
+        Ok(r)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let q = &self.q;
+        check_square(q, "rate matrix")?;
         let k = q.nrows();
         if k == 1 {
             if q[(0, 0)] != 0.0 {
@@ -244,9 +266,9 @@ impl RateMatrix {
                     q[(0, 0)]
                 ));
             }
-            return Ok(Self { q });
+            return Ok(());
         }
-        let scale = max_abs(&q);
+        let scale = q.amax();
         for i in 0..k {
             for j in 0..k {
                 let v = q[(i, j)];
@@ -264,7 +286,7 @@ impl RateMatrix {
                 return invalid(format!("rate matrix row {i} sums to {sum}, not 0"));
             }
         }
-        Ok(Self { q })
+        Ok(())
     }
 
     /// `Q = diag(1 / L) (Pi - I)` for an embedded `Pi` and mean lengths `L`.
@@ -303,9 +325,63 @@ impl RateMatrix {
                 "the logarithm has a row with no positive rate: a category never leaves",
             );
         }
-        let distance = max_abs(&(&q - &q0));
-        let exact = distance <= 1e-12 * max_abs(&q0);
+        let distance = (&q - &q0).amax();
+        let exact = distance <= 1e-12 * q0.amax();
         Ok((Self::new(q)?, Projection { distance, exact }))
+    }
+
+    /// Builds a generator from geological proportions, mean lengths, and optional embedded
+    /// probabilities with Carle background fill (or maximum entropy when `embedded` is `None`).
+    pub fn from_geology_axis(
+        proportions: &[f64],
+        mean_lengths: &[f64],
+        embedded: Option<&Mat>,
+        background: usize,
+        symmetric: bool,
+    ) -> Result<Self> {
+        let k = proportions.len();
+        if mean_lengths.len() != k {
+            return invalid(format!("give {k} mean lengths, not {}", mean_lengths.len()));
+        }
+        let Some(pi) = embedded else {
+            return Self::max_entropy(proportions, mean_lengths);
+        };
+        if pi.nrows() != k || pi.ncols() != k {
+            return invalid(format!(
+                "embedded matrix is {}x{}, not {k}x{k}",
+                pi.nrows(),
+                pi.ncols()
+            ));
+        }
+        if background >= k {
+            return invalid(format!("background {background} is not a category of {k}"));
+        }
+        check_probabilities(proportions, k)?;
+        let mut partial = Mat::zeros(k, k);
+        for i in (0..k).filter(|&i| i != background) {
+            let l = mean_lengths[i];
+            if !(l > 0.0 && l.is_finite()) {
+                return invalid(format!("mean length {i} = {l} must be positive and finite"));
+            }
+            partial[(i, i)] = -1.0 / l;
+            for j in (0..k).filter(|&j| j != background && j != i) {
+                let v = pi[(i, j)];
+                if !(0.0..=1.0).contains(&v) {
+                    return invalid(format!("embedded entry ({i}, {j}) = {v} is outside [0, 1]"));
+                }
+                if !symmetric || i < j {
+                    partial[(i, j)] = v / l;
+                }
+            }
+        }
+        if symmetric {
+            for i in (0..k).filter(|&i| i != background) {
+                for j in (0..i).filter(|&j| j != background) {
+                    partial[(i, j)] = proportions[j] * partial[(j, i)] / proportions[i];
+                }
+            }
+        }
+        Self::from_partial(&partial, proportions, background)
     }
 
     /// Carle background fill: rates given for all i, j != `background` (diagonals included);
@@ -371,20 +447,17 @@ impl RateMatrix {
         } else {
             quasi_independence(&phi, &phi, 1e-13, 10_000)?
         };
-        let q = Mat::from_fn(k, k, |i, j| {
+        let mut q = Mat::from_fn(k, k, |i, j| {
             if i == j {
                 -1.0 / mean_lengths[i]
             } else {
-                e[(i, j)] / phi[i] / mean_lengths[i]
+                e[(i, j)] / proportions[i]
             }
         });
-        let mut q = q;
         for i in 0..k {
-            let off: f64 = (0..k).filter(|&j| j != i).map(|j| q[(i, j)]).sum();
-            let f = 1.0 / mean_lengths[i] / off;
-            (0..k).filter(|&j| j != i).for_each(|j| q[(i, j)] *= f);
+            scale_off_diag_row(&mut q, i, 1.0 / mean_lengths[i]);
         }
-        let scale = max_abs(&q);
+        let scale = q.amax();
         for j in 0..k {
             let s: f64 = (0..k).map(|i| proportions[i] * q[(i, j)]).sum();
             if s.abs() > 1e-12 * scale {
@@ -446,11 +519,8 @@ impl RateMatrix {
             }
         });
         for i in 0..k {
-            let off: f64 = (0..k).filter(|&j| j != i).map(|j| r[(i, j)]).sum();
-            if off > 0.0 {
-                let f = -r[(i, i)] / off;
-                (0..k).filter(|&j| j != i).for_each(|j| r[(i, j)] *= f);
-            }
+            let target = -r[(i, i)];
+            scale_off_diag_row(&mut r, i, target);
         }
         RateMatrix { q: r }
     }
@@ -458,7 +528,7 @@ impl RateMatrix {
     /// `max |p_i q_ij - p_j q_ji| <= tol * max |q|`.
     pub fn is_reversible(&self, p: &[f64], tol: f64) -> bool {
         let k = self.k();
-        let scale = max_abs(&self.q);
+        let scale = self.q.amax();
         (0..k).all(|i| {
             (0..k).all(|j| (p[i] * self.q[(i, j)] - p[j] * self.q[(j, i)]).abs() <= tol * scale)
         })

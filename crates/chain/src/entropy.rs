@@ -31,10 +31,10 @@ impl MarkovChain {
         let p = self.transition.matrix();
         let nu = self.transition.stationary()?;
         let post: Vec<f64> = (0..m).map(|i| h(p.row(i).iter().copied())).collect();
-        let r = match &self.counts {
-            Some(n) => n.clone(),
-            None => Mat::from_fn(m, m, |i, j| nu[i] * p[(i, j)]),
-        };
+        let r = self
+            .counts
+            .clone()
+            .unwrap_or_else(|| Mat::from_fn(m, m, |i, j| nu[i] * p[(i, j)]));
         let pre: Vec<f64> = (0..m)
             .map(|j| {
                 let s: f64 = r.column(j).sum();
@@ -45,11 +45,7 @@ impl MarkovChain {
                 }
             })
             .collect();
-        let max = if self.transition.is_embedded() {
-            ((m - 1) as f64).log2()
-        } else {
-            (m as f64).log2()
-        };
+        let max = ((m - usize::from(self.transition.is_embedded())) as f64).log2();
         let norm = |v: &[f64]| -> Vec<f64> {
             v.iter()
                 .map(|&x| if max > 0.0 { x / max } else { 0.0 })
@@ -58,7 +54,7 @@ impl MarkovChain {
         Ok(Entropy {
             post_normalized: norm(&post),
             pre_normalized: norm(&pre),
-            chain: (0..m).map(|i| nu[i] * post[i]).sum(),
+            chain: nu.iter().zip(&post).map(|(a, b)| a * b).sum(),
             post,
             pre,
             max,
@@ -67,17 +63,12 @@ impl MarkovChain {
 
     /// `F - F^T` with `F_jk = p_j q_jk` or `nu_j pi_jk`.
     pub fn asymmetry(&self) -> Result<Mat> {
-        let f = match &self.generator {
-            Some(q) => {
-                let p = q.stationary()?;
-                Mat::from_fn(self.k(), self.k(), |j, k| p[j] * q.matrix()[(j, k)])
-            }
-            None => {
-                let nu = self.transition.stationary()?;
-                let pi = self.transition.matrix();
-                Mat::from_fn(self.k(), self.k(), |j, k| nu[j] * pi[(j, k)])
-            }
+        let (w, m) = match &self.generator {
+            Some(q) => (q.stationary()?, q.matrix()),
+            None => (self.transition.stationary()?, self.transition.matrix()),
         };
-        Ok(&f - f.transpose())
+        Ok(Mat::from_fn(self.k(), self.k(), |j, k| {
+            w[j] * m[(j, k)] - w[k] * m[(k, j)]
+        }))
     }
 }

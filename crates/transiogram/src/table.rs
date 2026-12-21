@@ -1,7 +1,7 @@
 use std::mem::size_of;
 
 use rayon::prelude::*;
-use transiograms_core::{Grid, Mat, Result, invalid, memory};
+use transiograms_core::{Code, Grid, MISSING, Mat, Result, invalid, memory};
 
 use crate::model1d::reverse;
 use crate::model3d::TransitionModel;
@@ -18,6 +18,97 @@ pub struct Table {
 impl Table {
     pub fn get(&self, d: [i64; 3]) -> Option<usize> {
         self.offsets.iter().position(|&o| o == d)
+    }
+
+    /// Heap bytes currently held by this table.
+    pub fn bytes(&self) -> u64 {
+        let mat_data: usize = self
+            .transition
+            .iter()
+            .map(|m| m.len() * size_of::<f64>())
+            .sum();
+        (self.offsets.capacity() * size_of::<[i64; 3]>()
+            + self.closeness.capacity() * size_of::<f64>()
+            + self.transition.capacity() * size_of::<Mat>()
+            + mat_data) as u64
+    }
+}
+
+/// Sector index in `0..8` from the sign bits of `d`: bit `a` is 1 when `d[a] < 0`.
+#[inline]
+pub fn octant(d: [i64; 3]) -> usize {
+    usize::from(d[0] < 0) | (usize::from(d[1] < 0) << 1) | (usize::from(d[2] < 0) << 2)
+}
+
+/// Closeness-ordered, optionally sector-bounded neighbour scan over an offset table.
+pub struct TableSearch<'a> {
+    offsets: &'a [[i64; 3]],
+    count: [i64; 3],
+    sector_mask: usize,
+    reachable_sectors: usize,
+}
+
+impl<'a> TableSearch<'a> {
+    pub fn new(offsets: &'a [[i64; 3]], grid: &Grid) -> Self {
+        let sector_mask = if grid.is_2d() { 3 } else { 7 };
+        let mut seen = [false; 8];
+        for &d in offsets {
+            seen[octant(d) & sector_mask] = true;
+        }
+        Self {
+            offsets,
+            count: grid.count.map(|c| c as i64),
+            sector_mask,
+            reachable_sectors: seen.iter().filter(|&&s| s).count(),
+        }
+    }
+
+    pub fn reachable_sectors(&self) -> usize {
+        self.reachable_sectors
+    }
+
+    /// Scans `offsets` in table order around `ijk`, calling `push(table_idx, offset, code)` for
+    /// up to `max_data` informed cells, with at most `max_per_sector` per sector when positive.
+    pub fn scan(
+        &self,
+        ijk: [usize; 3],
+        informed: &[Code],
+        max_data: usize,
+        max_per_sector: usize,
+        mut push: impl FnMut(usize, [i64; 3], Code),
+    ) {
+        if max_data == 0 {
+            return;
+        }
+        let mut per_sector = [0usize; 8];
+        let mut found = 0usize;
+        let [nx, ny, nz] = self.count;
+        for (t, &d) in self.offsets.iter().enumerate() {
+            let (i, j, k) = (
+                ijk[0] as i64 + d[0],
+                ijk[1] as i64 + d[1],
+                ijk[2] as i64 + d[2],
+            );
+            if i < 0 || j < 0 || k < 0 || i >= nx || j >= ny || k >= nz {
+                continue;
+            }
+            let code = informed[(i + nx * (j + ny * k)) as usize];
+            if code == MISSING {
+                continue;
+            }
+            if max_per_sector > 0 {
+                let s = octant(d) & self.sector_mask;
+                if per_sector[s] >= max_per_sector {
+                    continue;
+                }
+                per_sector[s] += 1;
+            }
+            push(t, d, code);
+            found += 1;
+            if found == max_data {
+                return;
+            }
+        }
     }
 }
 

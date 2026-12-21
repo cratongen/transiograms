@@ -1,8 +1,8 @@
 //! Duration laws, `HiddenSemiMarkovModel` and `select_states`.
 
-use numpy::{PyArray1, PyArray2};
+use numpy::PyArray1;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyDict, PyList};
 use serde::{Deserialize, Serialize};
 use transiograms_core::rng::tag;
 use transiograms_core::{Mat, Result as VResult, Stream};
@@ -11,83 +11,49 @@ use transiograms_hsmm::{
     Duration, DurationDist, DurationFamily, Hsmm, ModelKind, SelectionSpec, select_states as select,
 };
 
-use crate::args::{direction, floats, mat, mat2, to_rust, vec1};
+use crate::args::{floats, opt_map, parse_enum, to_rust, vec1, vec1_i64};
 use crate::core::{json, unjson};
 use crate::hmm::{
-    Common, Engine, Input, PyHiddenMarkovModel, covariance_type, criteria, distributions,
-    distributions_py, each, emission_name, input, predict_of, proba_of, sample_of,
-    sample_posterior_of, score_of, set_pseudocount, viterbi_of,
+    Common, Engine, PyHiddenMarkovModel, distributions, extract_start_transition, set_pseudocount,
 };
 use crate::invalid;
 
 fn law_checked(d: DurationDist) -> PyResult<DurationDist> {
-    d.law.validate(d.law_support()).map_err(to_rust)?;
+    let support = match &d.law {
+        Duration::Empirical { pmf } => pmf.len().max(1),
+        _ => 1,
+    };
+    d.law.validate(support).map_err(to_rust)?;
     if !(d.pseudocount >= 0.0 && d.pseudocount.is_finite()) {
         return Err(invalid("pseudocount must be finite and non-negative"));
     }
     Ok(d)
 }
 
-trait Support {
-    fn law_support(&self) -> usize;
+fn new_law(law: Duration, pseudocount: f64, frozen: bool) -> PyResult<DurationDist> {
+    law_checked(DurationDist {
+        law,
+        frozen,
+        pseudocount,
+    })
 }
 
-impl Support for DurationDist {
-    /// A support on which every valid law has mass: the empirical pmf length, else 1.
-    fn law_support(&self) -> usize {
-        match &self.law {
-            Duration::Empirical { pmf } => pmf.len().max(1),
-            _ => 1,
-        }
-    }
-}
-
-fn pmf_of<'py>(
-    py: Python<'py>,
-    d: &DurationDist,
-    max_duration: usize,
-) -> PyResult<Bound<'py, PyArray1<f64>>> {
+fn check_duration_support(d: &DurationDist, max_duration: usize, what: &str) -> PyResult<()> {
     if max_duration == 0 {
         return Err(invalid("max_duration must be at least 1"));
     }
-    transiograms_core::memory::check(
-        (max_duration as u64).saturating_mul(24),
-        None,
-        "duration pmf",
-    )
-    .map_err(to_rust)?;
-    d.law.validate(max_duration).map_err(to_rust)?;
-    Ok(vec1(
-        py,
-        d.law
-            .log_pmf(max_duration)
-            .into_iter()
-            .map(f64::exp)
-            .collect(),
-    ))
-}
-
-fn mean_of(d: &DurationDist, max_duration: usize) -> PyResult<f64> {
-    if max_duration == 0 {
-        return Err(invalid("max_duration must be at least 1"));
-    }
-    transiograms_core::memory::check(
-        (max_duration as u64).saturating_mul(24),
-        None,
-        "duration mean",
-    )
-    .map_err(to_rust)?;
-    d.law.validate(max_duration).map_err(to_rust)?;
-    Ok(d.law.mean(max_duration))
+    transiograms_core::memory::check((max_duration as u64).saturating_mul(24), None, what)
+        .map_err(to_rust)?;
+    d.law.validate(max_duration).map_err(to_rust)
 }
 
 macro_rules! duration_class {
-    ($ty:ident, $name:literal, { $($own:tt)* }) => {
+    ($ty:ident, $name:literal, $pat:pat, { $($own:tt)* }) => {
         #[pymethods]
         impl $ty {
             $($own)*
 
-                    /// Probabilities of durations ``1..=max_duration``, renormalised on that support.
+            /// Probabilities of durations ``1..=max_duration``, renormalised on that support.
             ///
             /// Parameters
             /// ----------
@@ -103,10 +69,24 @@ macro_rules! duration_class {
             /// ------
             /// InvalidInput
             ///     When ``max_duration`` is 0 or the law has no mass on the support.
-            fn pmf<'py>(&self, py: Python<'py>, max_duration: usize) -> PyResult<Bound<'py, PyArray1<f64>>> {
-                pmf_of(py, &self.0, max_duration)
+            fn pmf<'py>(
+                &self,
+                py: Python<'py>,
+                max_duration: usize,
+            ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+                check_duration_support(&self.0, max_duration, "duration pmf")?;
+                Ok(vec1(
+                    py,
+                    self.0
+                        .law
+                        .log_pmf(max_duration)
+                        .into_iter()
+                        .map(f64::exp)
+                        .collect(),
+                ))
             }
-                    /// Mean duration of the law truncated to ``1..=max_duration``.
+
+            /// Mean duration of the law truncated to ``1..=max_duration``.
             ///
             /// Parameters
             /// ----------
@@ -122,13 +102,16 @@ macro_rules! duration_class {
             /// InvalidInput
             ///     When ``max_duration`` is 0 or the law has no mass on the support.
             fn mean(&self, max_duration: usize) -> PyResult<f64> {
-                mean_of(&self.0, max_duration)
+                check_duration_support(&self.0, max_duration, "duration mean")?;
+                Ok(self.0.law.mean(max_duration))
             }
+
             /// Whether the parameters stay fixed while fitting.
             #[getter]
             fn frozen(&self) -> bool {
                 self.0.frozen
             }
+
             /// JSON text of this object; ``from_json`` reads it back.
             ///
             /// Returns
@@ -137,6 +120,7 @@ macro_rules! duration_class {
             fn to_json(&self) -> PyResult<String> {
                 json(&self.0)
             }
+
             /// An object of this class from the text written by ``to_json``.
             ///
             /// Parameters
@@ -154,16 +138,14 @@ macro_rules! duration_class {
             ///     When ``text`` is not JSON of this class or describes an invalid object.
             #[staticmethod]
             fn from_json(text: &str) -> PyResult<Self> {
-                let d: DurationDist = unjson(text, $name)?;
-                let d = law_checked(d)?;
-                match (&d.law, $name) {
-                    (Duration::Geometric { .. }, "Geometric")
-                    | (Duration::Poisson { .. }, "ShiftedPoisson")
-                    | (Duration::NegativeBinomial { .. }, "NegativeBinomial")
-                    | (Duration::Empirical { .. }, "EmpiricalDuration") => Ok(Self(d)),
-                    _ => Err(invalid(format!("not {} JSON", $name))),
+                let d = law_checked(unjson(text, $name)?)?;
+                if matches!(d.law, $pat) {
+                    Ok(Self(d))
+                } else {
+                    Err(invalid(format!("not {} JSON", $name)))
                 }
             }
+
             fn __repr__(&self) -> String {
                 let args = match &self.0.law {
                     Duration::Geometric { p } => format!("p={p}"),
@@ -210,16 +192,11 @@ macro_rules! duration_class {
 #[derive(Clone, PartialEq)]
 pub struct PyGeometric(DurationDist);
 
-duration_class!(PyGeometric, "Geometric", {
+duration_class!(PyGeometric, "Geometric", Duration::Geometric { .. }, {
     #[new]
     #[pyo3(signature = (p, *, frozen=false))]
     fn new(p: f64, frozen: bool) -> PyResult<Self> {
-        law_checked(DurationDist {
-            law: Duration::Geometric { p },
-            frozen,
-            pseudocount: 0.0,
-        })
-        .map(Self)
+        new_law(Duration::Geometric { p }, 0.0, frozen).map(Self)
     }
     /// Probability of ending the run at each step.
     #[getter]
@@ -263,26 +240,26 @@ duration_class!(PyGeometric, "Geometric", {
 #[derive(Clone, PartialEq)]
 pub struct PyShiftedPoisson(DurationDist);
 
-duration_class!(PyShiftedPoisson, "ShiftedPoisson", {
-    #[new]
-    #[pyo3(signature = (rate, *, frozen=false))]
-    fn new(rate: f64, frozen: bool) -> PyResult<Self> {
-        law_checked(DurationDist {
-            law: Duration::Poisson { rate },
-            frozen,
-            pseudocount: 0.0,
-        })
-        .map(Self)
-    }
-    /// Rate of the shifted law; the mean duration is ``1 + rate``.
-    #[getter]
-    fn rate(&self) -> f64 {
-        match self.0.law {
-            Duration::Poisson { rate } => rate,
-            _ => f64::NAN,
+duration_class!(
+    PyShiftedPoisson,
+    "ShiftedPoisson",
+    Duration::Poisson { .. },
+    {
+        #[new]
+        #[pyo3(signature = (rate, *, frozen=false))]
+        fn new(rate: f64, frozen: bool) -> PyResult<Self> {
+            new_law(Duration::Poisson { rate }, 0.0, frozen).map(Self)
+        }
+        /// Rate of the shifted law; the mean duration is ``1 + rate``.
+        #[getter]
+        fn rate(&self) -> f64 {
+            match self.0.law {
+                Duration::Poisson { rate } => rate,
+                _ => f64::NAN,
+            }
         }
     }
-});
+);
 
 /// Shifted negative binomial duration ``C(u + r - 2, u - 1) p^r (1 - p)^(u - 1)``.
 ///
@@ -318,34 +295,34 @@ duration_class!(PyShiftedPoisson, "ShiftedPoisson", {
 #[derive(Clone, PartialEq)]
 pub struct PyNegativeBinomial(DurationDist);
 
-duration_class!(PyNegativeBinomial, "NegativeBinomial", {
-    #[new]
-    #[pyo3(signature = (r, p, *, frozen=false))]
-    fn new(r: f64, p: f64, frozen: bool) -> PyResult<Self> {
-        law_checked(DurationDist {
-            law: Duration::NegativeBinomial { r, p },
-            frozen,
-            pseudocount: 0.0,
-        })
-        .map(Self)
-    }
-    /// Shape ``r > 0``.
-    #[getter]
-    fn r(&self) -> f64 {
-        match self.0.law {
-            Duration::NegativeBinomial { r, .. } => r,
-            _ => f64::NAN,
+duration_class!(
+    PyNegativeBinomial,
+    "NegativeBinomial",
+    Duration::NegativeBinomial { .. },
+    {
+        #[new]
+        #[pyo3(signature = (r, p, *, frozen=false))]
+        fn new(r: f64, p: f64, frozen: bool) -> PyResult<Self> {
+            new_law(Duration::NegativeBinomial { r, p }, 0.0, frozen).map(Self)
+        }
+        /// Shape ``r > 0``.
+        #[getter]
+        fn r(&self) -> f64 {
+            match self.0.law {
+                Duration::NegativeBinomial { r, .. } => r,
+                _ => f64::NAN,
+            }
+        }
+        /// Success probability ``0 < p <= 1``.
+        #[getter]
+        fn p(&self) -> f64 {
+            match self.0.law {
+                Duration::NegativeBinomial { p, .. } => p,
+                _ => f64::NAN,
+            }
         }
     }
-    /// Success probability ``0 < p <= 1``.
-    #[getter]
-    fn p(&self) -> f64 {
-        match self.0.law {
-            Duration::NegativeBinomial { p, .. } => p,
-            _ => f64::NAN,
-        }
-    }
-});
+);
 
 /// Empirical duration: ``pmf[u - 1]`` on ``u = 1..len(pmf)``.
 ///
@@ -381,42 +358,42 @@ duration_class!(PyNegativeBinomial, "NegativeBinomial", {
 #[derive(Clone, PartialEq)]
 pub struct PyEmpiricalDuration(DurationDist);
 
-duration_class!(PyEmpiricalDuration, "EmpiricalDuration", {
-    #[new]
-    #[pyo3(signature = (pmf, *, pseudocount=0.0, frozen=false))]
-    fn new(pmf: &Bound<PyAny>, pseudocount: f64, frozen: bool) -> PyResult<Self> {
-        law_checked(DurationDist {
-            law: Duration::Empirical {
-                pmf: floats(pmf, "pmf")?,
-            },
-            frozen,
-            pseudocount,
-        })
-        .map(Self)
+duration_class!(
+    PyEmpiricalDuration,
+    "EmpiricalDuration",
+    Duration::Empirical { .. },
+    {
+        #[new]
+        #[pyo3(signature = (pmf, *, pseudocount=0.0, frozen=false))]
+        fn new(pmf: &Bound<PyAny>, pseudocount: f64, frozen: bool) -> PyResult<Self> {
+            new_law(
+                Duration::Empirical {
+                    pmf: floats(pmf, "pmf")?,
+                },
+                pseudocount,
+                frozen,
+            )
+            .map(Self)
+        }
+        /// Count added to every symbol or duration count in the M-step.
+        #[getter]
+        fn pseudocount(&self) -> f64 {
+            self.0.pseudocount
+        }
     }
-    /// Count added to every symbol or duration count in the M-step.
-    #[getter]
-    fn pseudocount(&self) -> f64 {
-        self.0.pseudocount
-    }
-});
+);
 
 fn duration_of(obj: &Bound<PyAny>) -> PyResult<DurationDist> {
-    if let Ok(d) = obj.cast::<PyGeometric>() {
-        return Ok(d.get().0.clone());
-    }
-    if let Ok(d) = obj.cast::<PyShiftedPoisson>() {
-        return Ok(d.get().0.clone());
-    }
-    if let Ok(d) = obj.cast::<PyNegativeBinomial>() {
-        return Ok(d.get().0.clone());
-    }
-    if let Ok(d) = obj.cast::<PyEmpiricalDuration>() {
-        return Ok(d.get().0.clone());
-    }
-    Err(invalid(
-        "durations must be Geometric, ShiftedPoisson, NegativeBinomial or EmpiricalDuration objects",
-    ))
+    obj.cast::<PyGeometric>()
+        .map(|d| d.get().0.clone())
+        .or_else(|_| obj.cast::<PyShiftedPoisson>().map(|d| d.get().0.clone()))
+        .or_else(|_| obj.cast::<PyNegativeBinomial>().map(|d| d.get().0.clone()))
+        .or_else(|_| obj.cast::<PyEmpiricalDuration>().map(|d| d.get().0.clone()))
+        .map_err(|_| {
+            invalid(
+                "durations must be Geometric, ShiftedPoisson, NegativeBinomial or EmpiricalDuration objects",
+            )
+        })
 }
 
 fn duration_py(py: Python, d: &DurationDist) -> PyResult<Py<PyAny>> {
@@ -429,15 +406,16 @@ fn duration_py(py: Python, d: &DurationDist) -> PyResult<Py<PyAny>> {
 }
 
 fn duration_family(s: &str) -> PyResult<DurationFamily> {
-    match s {
-        "geometric" => Ok(DurationFamily::Geometric),
-        "poisson" => Ok(DurationFamily::Poisson),
-        "negative_binomial" => Ok(DurationFamily::NegativeBinomial),
-        "empirical" => Ok(DurationFamily::Empirical),
-        _ => Err(invalid(format!(
-            "duration must be \"geometric\", \"poisson\", \"negative_binomial\" or \"empirical\", not {s:?}"
-        ))),
-    }
+    parse_enum(
+        s,
+        "duration",
+        &[
+            ("geometric", DurationFamily::Geometric),
+            ("poisson", DurationFamily::Poisson),
+            ("negative_binomial", DurationFamily::NegativeBinomial),
+            ("empirical", DurationFamily::Empirical),
+        ],
+    )
 }
 
 fn family_of_law(d: &Duration) -> DurationFamily {
@@ -473,7 +451,7 @@ fn max_durations(
     Ok(Some(m))
 }
 
-struct Engined<'a>(&'a Hsmm);
+struct Engined<'a>(pub(crate) &'a Hsmm);
 
 impl Engine for Engined<'_> {
     fn k(&self) -> usize {
@@ -588,809 +566,29 @@ impl Engine for Engined<'_> {
 )]
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct PyHiddenSemiMarkovModel {
-    common: Common,
+    pub(crate) common: Common,
     duration: String,
     max_duration: Option<Vec<usize>>,
     start: Option<Vec<f64>>,
     #[serde(with = "transiograms_core::serde_mat::option")]
     transition: Option<Mat>,
-    emissions: Option<Vec<Emission>>,
+    pub(crate) emissions: Option<Vec<Emission>>,
     durations: Option<Vec<DurationDist>>,
-    model: Option<Hsmm>,
-    history: Vec<f64>,
-    converged: bool,
-    n_iter: usize,
+    pub(crate) model: Option<Hsmm>,
+    pub(crate) history: Vec<f64>,
+    pub(crate) converged: bool,
+    pub(crate) n_iter: usize,
 }
 
 impl PyHiddenSemiMarkovModel {
-    fn fitted(&self) -> PyResult<&Hsmm> {
+    pub(crate) fn fitted(&self) -> PyResult<&Hsmm> {
         self.model.as_ref().ok_or_else(|| {
             invalid("the model is not fitted; call fit or give start, transition, distributions, durations and max_duration")
         })
     }
 
-    fn family(&self) -> PyResult<DurationFamily> {
-        match self.durations.as_ref().and_then(|d| d.first()) {
-            Some(d) => Ok(family_of_law(&d.law)),
-            None => duration_family(&self.duration),
-        }
-    }
-
-    fn input<'py>(
-        &self,
-        sequences: &Bound<'py, PyAny>,
-        holes: Option<&Bound<'py, PyAny>>,
-        labels: Option<&Bound<'py, PyAny>>,
-        allowed: Option<&Bound<'py, PyAny>>,
-        data: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Input> {
-        let d = self
-            .model
-            .as_ref()
-            .map(|m| &m.emissions)
-            .or(self.emissions.as_ref())
-            .map(|e| e[0].dim());
-        input(
-            sequences,
-            holes,
-            labels,
-            allowed,
-            data,
-            self.common.direction,
-            d,
-            self.common.n_states,
-            self.common.categorical(),
-        )
-    }
-}
-
-#[pymethods]
-impl PyHiddenSemiMarkovModel {
-    #[new]
-    #[pyo3(signature = (distributions, durations=None, *, start=None, transition=None, emission="gaussian", duration="geometric", covariance_type="diag", n_symbols=None, n_mix=1, max_duration=None, max_iter=100, tol=1e-6, n_init=1, seed=0, params="sted", init_params=None, start_prior=1.0, transition_prior=1.0, covariance_prior=1e-6, pseudocount=0.0, direction="up", ordering="none"))]
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        distributions: &Bound<PyAny>,
-        durations: Option<&Bound<PyAny>>,
-        start: Option<&Bound<PyAny>>,
-        transition: Option<&Bound<PyAny>>,
-        emission: &str,
-        duration: &str,
-        covariance_type: &str,
-        n_symbols: Option<usize>,
-        n_mix: usize,
-        max_duration: Option<&Bound<PyAny>>,
-        max_iter: usize,
-        tol: f64,
-        n_init: usize,
-        seed: i128,
-        params: &str,
-        init_params: Option<String>,
-        start_prior: f64,
-        transition_prior: f64,
-        covariance_prior: f64,
-        pseudocount: f64,
-        direction: &str,
-        ordering: &str,
-    ) -> PyResult<Self> {
-        let seed = crate::args::seed(seed)?;
-        let (k, emissions) = self::distributions(distributions)?;
-        duration_family(duration)?;
-        let emission = match &emissions {
-            Some(e) => match e[0] {
-                Emission::Categorical(_) => "categorical".to_string(),
-                Emission::Gaussian(_) => "gaussian".to_string(),
-                Emission::Poisson(_) => "poisson".to_string(),
-                Emission::Mixture(_) => "mixture".to_string(),
-            },
-            None => emission_name(emission)?,
-        };
-        let durations = durations
-            .filter(|o| !o.is_none())
-            .map(|o| -> PyResult<Vec<DurationDist>> {
-                let items: Vec<Bound<PyAny>> = o.try_iter()?.collect::<PyResult<_>>()?;
-                items.iter().map(duration_of).collect()
-            })
-            .transpose()?;
-        if let Some(d) = &durations
-            && d.len() != k
-        {
-            return Err(invalid(format!(
-                "give {k} durations, one per state, not {}",
-                d.len()
-            )));
-        }
-        let common = Common {
-            n_states: k,
-            emission,
-            covariance_type: self::covariance_type(covariance_type)?,
-            n_symbols,
-            n_mix,
-            max_iter,
-            tol,
-            n_init,
-            seed,
-            params: params.to_string(),
-            init_params,
-            start_prior,
-            transition_prior,
-            covariance_prior,
-            pseudocount,
-            direction: self::direction(direction)?,
-            ordering: ordering.to_string(),
-        };
-        common.ordering()?;
-        Params::parse(params).map_err(to_rust)?;
-        if let Some(p) = &common.init_params {
-            Params::parse(p).map_err(to_rust)?;
-        }
-        let max_duration = max_durations(max_duration, k, None)?;
-        let start = start
-            .filter(|o| !o.is_none())
-            .map(|o| floats(o, "start"))
-            .transpose()?;
-        let transition = transition
-            .filter(|o| !o.is_none())
-            .map(|o| mat(o, "transition"))
-            .transpose()?;
-        let model = match (&start, &transition, &emissions, &durations, &max_duration) {
-            (Some(s), Some(t), Some(e), Some(d), Some(m)) => Some(
-                Hsmm::new(s.clone(), t.clone(), d.clone(), e.clone(), m.clone())
-                    .map_err(to_rust)?,
-            ),
-            _ => None,
-        };
-        Ok(Self {
-            common,
-            duration: duration.to_string(),
-            max_duration,
-            start,
-            transition,
-            emissions,
-            durations,
-            model,
-            history: vec![],
-            converged: false,
-            n_iter: 0,
-        })
-    }
-
-    /// The HSMM equivalent to ``hmm``: geometric durations with ``p = 1 - a_jj`` and the
-    /// transition matrix renormalised off the diagonal.
-    ///
-    /// Parameters
-    /// ----------
-    /// hmm : HiddenMarkovModel
-    ///     A fitted or fully specified model.
-    /// max_duration : int
-    ///     Longest duration of every state.
-    ///
-    /// Returns
-    /// -------
-    /// HiddenSemiMarkovModel
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``hmm`` is not fitted, ``max_duration`` is 0, or a state is absorbing.
-    #[staticmethod]
-    #[pyo3(signature = (hmm, *, max_duration))]
-    fn from_hmm(hmm: &PyHiddenMarkovModel, max_duration: usize) -> PyResult<Self> {
-        let h = hmm.fitted()?;
-        let model = Hsmm::from_hmm(h, max_duration).map_err(to_rust)?;
-        let k = h.k();
-        let common = hmm.common().clone();
-        Ok(Self {
-            common: Common {
-                n_states: k,
-                params: "sted".to_string(),
-                ..common
-            },
-            duration: "geometric".to_string(),
-            max_duration: Some(model.max_duration.clone()),
-            start: Some(model.start.clone()),
-            transition: Some(model.transition.clone()),
-            emissions: Some(model.emissions.clone()),
-            durations: Some(model.durations.clone()),
-            model: Some(model),
-            history: vec![],
-            converged: false,
-            n_iter: 0,
-        })
-    }
-
-    /// EM fit over all holes, with seeded restarts.
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like or list of array_like
-    ///     Observations, rows top-down by depth: one array per hole, or one array split by
-    ///     ``holes``.
-    /// holes : array_like, optional
-    ///     Hole identifier per row of a single ``sequences`` array.
-    /// data : mapping, optional
-    ///     Table whose columns ``sequences`` and ``holes`` name.
-    /// labels : array_like, optional
-    ///     Known state per row (-1 where unknown); the posterior is clamped to it.
-    /// allowed : array_like, optional
-    ///     Boolean ``(rows, K)`` mask of the states each row may take.
-    ///
-    /// Returns
-    /// -------
-    /// HiddenSemiMarkovModel
-    ///     This model, fitted.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the sequences do not match the emissions or ``labels`` and ``allowed`` leave a row
-    ///     no state.
-    /// ConvergenceError
-    ///     When every restart degenerates.
-    #[pyo3(signature = (sequences, *, holes=None, labels=None, allowed=None, data=None))]
-    fn fit<'py>(
-        mut slf: PyRefMut<'py, Self>,
-        py: Python<'py>,
-        sequences: &Bound<'py, PyAny>,
-        holes: Option<&Bound<'py, PyAny>>,
-        labels: Option<&Bound<'py, PyAny>>,
-        allowed: Option<&Bound<'py, PyAny>>,
-        data: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<PyRefMut<'py, Self>> {
-        let d = slf.emissions.as_ref().map(|e| e[0].dim());
-        let c = slf.common.clone();
-        let inp = input(
-            sequences,
-            holes,
-            labels,
-            allowed,
-            data,
-            c.direction,
-            d,
-            c.n_states,
-            c.categorical(),
-        )?;
-        let family = c.family(slf.emissions.as_deref(), &inp.seqs)?;
-        let dfam = slf.family()?;
-        let max_duration = match &slf.max_duration {
-            Some(m) => m.clone(),
-            None => max_durations(None, c.n_states, Some(&inp.seqs))?.expect("data given"),
-        };
-        let letters = c.init_letters(
-            "sted",
-            &[
-                ('s', slf.start.is_some()),
-                ('t', slf.transition.is_some()),
-                ('e', slf.emissions.is_some()),
-                ('d', slf.durations.is_some()),
-            ],
-        );
-        let opts = c.fit_options(&letters)?;
-        let (start, transition, emissions, durations) = (
-            slf.start.clone(),
-            slf.transition.clone(),
-            slf.emissions.clone(),
-            slf.durations.clone(),
-        );
-        let (model, report) = py
-            .detach(|| -> VResult<_> {
-                let clamps = inp.clamps.as_deref();
-                let mut stream = Stream::new(c.seed, &[tag::INIT, 0]);
-                let mut m = Hsmm::initialize(
-                    c.n_states,
-                    &family,
-                    dfam,
-                    &inp.seqs,
-                    clamps,
-                    &opts.priors,
-                    &max_duration,
-                    &mut stream,
-                )?;
-                match emissions {
-                    Some(e) => m.emissions = e,
-                    None => set_pseudocount(&mut m.emissions, c.pseudocount),
-                }
-                match durations {
-                    Some(d) => m.durations = d,
-                    None => {
-                        for d in &mut m.durations {
-                            d.pseudocount = c.pseudocount;
-                        }
-                    }
-                }
-                if let Some(s) = start {
-                    m.start = s;
-                }
-                if let Some(t) = transition {
-                    m.transition = t;
-                }
-                let mut m = Hsmm::new(
-                    m.start,
-                    m.transition,
-                    m.durations,
-                    m.emissions,
-                    m.max_duration,
-                )?;
-                let report = m.fit(&family, dfam, &inp.seqs, clamps, &opts)?;
-                Ok((m, report))
-            })
-            .map_err(to_rust)?;
-        slf.history = report.history;
-        slf.converged = report.converged;
-        slf.n_iter = report.n_iter;
-        slf.model = Some(model);
-        Ok(slf)
-    }
-
-    /// Total log-likelihood over holes (unclamped), summed over the segmentations of each hole.
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like or list of array_like
-    ///     Observations, rows top-down by depth: one array per hole, or one array split by
-    ///     ``holes``.
-    /// holes : array_like, optional
-    ///     Hole identifier per row of a single ``sequences`` array.
-    /// data : mapping, optional
-    ///     Table whose columns ``sequences`` and ``holes`` name.
-    ///
-    /// Returns
-    /// -------
-    /// float
-    ///     Sum of the per-hole log-likelihoods.
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, or the sequences do not match its emissions.
-    #[pyo3(signature = (sequences, *, holes=None, data=None))]
-    fn score(
-        &self,
-        py: Python,
-        sequences: &Bound<PyAny>,
-        holes: Option<&Bound<PyAny>>,
-        data: Option<&Bound<PyAny>>,
-    ) -> PyResult<f64> {
-        let inp = self.input(sequences, holes, None, None, data)?;
-        score_of(py, &Engined(self.fitted()?), &inp)
-    }
-
-    /// Log-likelihood of each hole (unclamped).
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like or list of array_like
-    ///     Observations, rows top-down by depth: one array per hole, or one array split by
-    ///     ``holes``.
-    /// holes : array_like, optional
-    ///     Hole identifier per row of a single ``sequences`` array.
-    /// data : mapping, optional
-    ///     Table whose columns ``sequences`` and ``holes`` name.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     float64 ``(n_holes,)`` in hole order; it sums to ``score``.
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, or the sequences do not match its emissions.
-    #[pyo3(signature = (sequences, *, holes=None, data=None))]
-    fn score_samples<'py>(
-        &self,
-        py: Python<'py>,
-        sequences: &Bound<'py, PyAny>,
-        holes: Option<&Bound<'py, PyAny>>,
-        data: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let inp = self.input(sequences, holes, None, None, data)?;
-        let e = Engined(self.fitted()?);
-        let lls = py.detach(|| each(&inp, |_, s, _| e.log_likelihood(s)))?;
-        Ok(vec1(py, lls))
-    }
-
-    /// Most likely states per row.
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like or list of array_like
-    ///     Observations, rows top-down by depth: one array per hole, or one array split by
-    ///     ``holes``.
-    /// holes : array_like, optional
-    ///     Hole identifier per row of a single ``sequences`` array.
-    /// data : mapping, optional
-    ///     Table whose columns ``sequences`` and ``holes`` name.
-    /// labels : array_like, optional
-    ///     Known state per row (-1 where unknown); the posterior is clamped to it.
-    /// allowed : array_like, optional
-    ///     Boolean ``(rows, K)`` mask of the states each row may take.
-    /// algorithm : {"viterbi", "map"}
-    ///     Best segmentation, or per-row posterior argmax.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray or list of numpy.ndarray
-    ///     int64 states in input row order.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, the sequences do not match its emissions, or
-    ///     ``algorithm`` is unknown.
-    #[pyo3(signature = (sequences, *, holes=None, labels=None, allowed=None, data=None, algorithm="viterbi"))]
-    #[allow(clippy::too_many_arguments)]
-    fn predict<'py>(
-        &self,
-        py: Python<'py>,
-        sequences: &Bound<'py, PyAny>,
-        holes: Option<&Bound<'py, PyAny>>,
-        labels: Option<&Bound<'py, PyAny>>,
-        allowed: Option<&Bound<'py, PyAny>>,
-        data: Option<&Bound<'py, PyAny>>,
-        algorithm: &str,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        if !matches!(algorithm, "viterbi" | "map") {
-            return Err(invalid(format!(
-                "algorithm must be \"viterbi\" or \"map\", not {algorithm:?}"
-            )));
-        }
-        let inp = self.input(sequences, holes, labels, allowed, data)?;
-        predict_of(py, &Engined(self.fitted()?), &inp, algorithm)
-    }
-
-    /// Posterior state probabilities per row, ``(rows, K)``, from segment starts and ends.
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like or list of array_like
-    ///     Observations, rows top-down by depth: one array per hole, or one array split by
-    ///     ``holes``.
-    /// holes : array_like, optional
-    ///     Hole identifier per row of a single ``sequences`` array.
-    /// data : mapping, optional
-    ///     Table whose columns ``sequences`` and ``holes`` name.
-    /// labels : array_like, optional
-    ///     Known state per row (-1 where unknown); the posterior is clamped to it.
-    /// allowed : array_like, optional
-    ///     Boolean ``(rows, K)`` mask of the states each row may take.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray or list of numpy.ndarray
-    ///     float64 ``(rows, K)`` in input row order, or one ``(t, K)`` array per hole when
-    ///     ``sequences`` is a list; each row sums to 1.
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, or the sequences do not match its emissions.
-    #[pyo3(signature = (sequences, *, holes=None, labels=None, allowed=None, data=None))]
-    fn predict_proba<'py>(
-        &self,
-        py: Python<'py>,
-        sequences: &Bound<'py, PyAny>,
-        holes: Option<&Bound<'py, PyAny>>,
-        labels: Option<&Bound<'py, PyAny>>,
-        allowed: Option<&Bound<'py, PyAny>>,
-        data: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let inp = self.input(sequences, holes, labels, allowed, data)?;
-        proba_of(py, &Engined(self.fitted()?), &inp)
-    }
-
-    /// Best segmentation per hole and its joint log-probability, durations included.
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like or list of array_like
-    ///     Observations, rows top-down by depth: one array per hole, or one array split by
-    ///     ``holes``.
-    /// holes : array_like, optional
-    ///     Hole identifier per row of a single ``sequences`` array.
-    /// data : mapping, optional
-    ///     Table whose columns ``sequences`` and ``holes`` name.
-    /// labels : array_like, optional
-    ///     Known state per row (-1 where unknown); the posterior is clamped to it.
-    /// allowed : array_like, optional
-    ///     Boolean ``(rows, K)`` mask of the states each row may take.
-    ///
-    /// Returns
-    /// -------
-    /// tuple of (numpy.ndarray or list of numpy.ndarray, numpy.ndarray)
-    ///     int64 states in input row order (a list when ``sequences`` is a list), and
-    ///     float64 log-probability per hole.
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, or the sequences do not match its emissions.
-    #[pyo3(signature = (sequences, *, holes=None, labels=None, allowed=None, data=None))]
-    fn viterbi<'py>(
-        &self,
-        py: Python<'py>,
-        sequences: &Bound<'py, PyAny>,
-        holes: Option<&Bound<'py, PyAny>>,
-        labels: Option<&Bound<'py, PyAny>>,
-        allowed: Option<&Bound<'py, PyAny>>,
-        data: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyTuple>> {
-        let inp = self.input(sequences, holes, labels, allowed, data)?;
-        viterbi_of(py, &Engined(self.fitted()?), &inp)
-    }
-
-    /// Seeded state paths and observations, one per length, rows top-down.
-    ///
-    /// Durations are drawn from the truncated laws; the last segment is cut at the length.
-    ///
-    /// Parameters
-    /// ----------
-    /// lengths : int or sequence of int
-    ///     Rows per simulated hole.
-    /// seed : int
-    ///     Seed; the same seed gives the same draws for any thread count.
-    ///
-    /// Returns
-    /// -------
-    /// tuple of (list of numpy.ndarray, list of numpy.ndarray)
-    ///     States (int64) and observations (``(t, d)``; int64 ``(t,)`` codes when categorical).
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, or the sequences do not match its emissions.
-    #[pyo3(signature = (lengths, *, seed=0))]
-    fn sample<'py>(
-        &self,
-        py: Python<'py>,
-        lengths: &Bound<'py, PyAny>,
-        seed: i128,
-    ) -> PyResult<Bound<'py, PyTuple>> {
-        let seed = crate::args::seed(seed)?;
-        sample_of(
-            py,
-            &Engined(self.fitted()?),
-            lengths,
-            seed,
-            self.common.direction,
-        )
-    }
-
-    /// ``n`` seeded segmentations drawn from the posterior by forward filtering, backward
-    /// sampling.
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like or list of array_like
-    ///     Observations, rows top-down by depth: one array per hole, or one array split by
-    ///     ``holes``.
-    /// n : int
-    ///     Number of draws.
-    /// seed : int
-    ///     Seed; draws do not depend on thread count.
-    /// holes : array_like, optional
-    ///     Hole identifier per row of a single ``sequences`` array.
-    /// data : mapping, optional
-    ///     Table whose columns ``sequences`` and ``holes`` name.
-    /// labels : array_like, optional
-    ///     Known state per row (-1 where unknown); the posterior is clamped to it.
-    /// allowed : array_like, optional
-    ///     Boolean ``(rows, K)`` mask of the states each row may take.
-    ///
-    /// Returns
-    /// -------
-    /// numpy.ndarray
-    ///     int64 ``(n, rows)``, columns in input row order.
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, or the sequences do not match its emissions.
-    #[pyo3(signature = (sequences, *, n=100, seed=0, holes=None, labels=None, allowed=None, data=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn sample_posterior<'py>(
-        &self,
-        py: Python<'py>,
-        sequences: &Bound<'py, PyAny>,
-        n: usize,
-        seed: i128,
-        holes: Option<&Bound<'py, PyAny>>,
-        labels: Option<&Bound<'py, PyAny>>,
-        allowed: Option<&Bound<'py, PyAny>>,
-        data: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let seed = crate::args::seed(seed)?;
-        let inp = self.input(sequences, holes, labels, allowed, data)?;
-        sample_posterior_of(py, &Engined(self.fitted()?), &inp, n, seed)
-    }
-
-    /// Akaike information criterion (lower is better): ``-2 log L + 2 p``.
-    ///
-    /// ``p`` counts the free parameters fitted under ``params``, durations included.
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like or list of array_like
-    ///     Observations, rows top-down by depth: one array per hole, or one array split by
-    ///     ``holes``.
-    /// holes : array_like, optional
-    ///     Hole identifier per row of a single ``sequences`` array.
-    /// data : mapping, optional
-    ///     Table whose columns ``sequences`` and ``holes`` name.
-    ///
-    /// Returns
-    /// -------
-    /// float
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, or the sequences do not match its emissions.
-    #[pyo3(signature = (sequences, *, holes=None, data=None))]
-    fn aic(
-        &self,
-        py: Python,
-        sequences: &Bound<PyAny>,
-        holes: Option<&Bound<PyAny>>,
-        data: Option<&Bound<PyAny>>,
-    ) -> PyResult<f64> {
-        let inp = self.input(sequences, holes, None, None, data)?;
-        let (ll, p, _, _) = criteria(py, &Engined(self.fitted()?), &inp, &self.common.params)?;
-        Ok(transiograms_hsmm::aic(ll, p))
-    }
-
-    /// Bayesian information criterion (lower is better): ``-2 log L + p ln n``.
-    ///
-    /// ``n`` is the number of rows. Depth samples are autocorrelated, so BIC tends to
-    /// favour too many states on dense logs.
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like or list of array_like
-    ///     Observations, rows top-down by depth: one array per hole, or one array split by
-    ///     ``holes``.
-    /// holes : array_like, optional
-    ///     Hole identifier per row of a single ``sequences`` array.
-    /// data : mapping, optional
-    ///     Table whose columns ``sequences`` and ``holes`` name.
-    ///
-    /// Returns
-    /// -------
-    /// float
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, or the sequences do not match its emissions.
-    #[pyo3(signature = (sequences, *, holes=None, data=None))]
-    fn bic(
-        &self,
-        py: Python,
-        sequences: &Bound<PyAny>,
-        holes: Option<&Bound<PyAny>>,
-        data: Option<&Bound<PyAny>>,
-    ) -> PyResult<f64> {
-        let inp = self.input(sequences, holes, None, None, data)?;
-        let (ll, p, n, _) = criteria(py, &Engined(self.fitted()?), &inp, &self.common.params)?;
-        Ok(transiograms_hsmm::bic(ll, p, n))
-    }
-
-    /// Integrated completed likelihood (lower is better): ``BIC + 2 H``.
-    ///
-    /// ``H`` is the exact entropy of the segmentation given the data, summed over holes.
-    ///
-    /// Parameters
-    /// ----------
-    /// sequences : array_like or list of array_like
-    ///     Observations, rows top-down by depth: one array per hole, or one array split by
-    ///     ``holes``.
-    /// holes : array_like, optional
-    ///     Hole identifier per row of a single ``sequences`` array.
-    /// data : mapping, optional
-    ///     Table whose columns ``sequences`` and ``holes`` name.
-    ///
-    /// Returns
-    /// -------
-    /// float
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When the model is not fitted, or the sequences do not match its emissions.
-    #[pyo3(signature = (sequences, *, holes=None, data=None))]
-    fn icl(
-        &self,
-        py: Python,
-        sequences: &Bound<PyAny>,
-        holes: Option<&Bound<PyAny>>,
-        data: Option<&Bound<PyAny>>,
-    ) -> PyResult<f64> {
-        let inp = self.input(sequences, holes, None, None, data)?;
-        let (ll, p, n, h) = criteria(py, &Engined(self.fitted()?), &inp, &self.common.params)?;
-        Ok(transiograms_hsmm::icl(ll, p, n, h))
-    }
-
-    /// Number of hidden states ``K``.
-    #[getter]
-    fn n_states(&self) -> usize {
-        self.common.n_states
-    }
-    /// Start probabilities, float64 ``(K,)``.
-    #[getter]
-    fn start<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        Ok(vec1(py, self.fitted()?.start.clone()))
-    }
-    /// Transition matrix between segments, float64 ``(K, K)`` with a zero diagonal.
-    #[getter]
-    fn transition<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        Ok(mat2(py, &self.fitted()?.transition))
-    }
-    /// Emission distribution of each state.
-    #[getter]
-    fn distributions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        distributions_py(py, &self.fitted()?.emissions)
-    }
-    /// Duration law of each state: ``Geometric``, ``ShiftedPoisson``, ``NegativeBinomial`` or
-    /// ``EmpiricalDuration``.
-    #[getter]
-    fn durations<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let d = &self.fitted()?.durations;
-        PyList::new(
-            py,
-            d.iter()
-                .map(|d| duration_py(py, d))
-                .collect::<PyResult<Vec<_>>>()?,
-        )
-    }
-    /// Longest duration per state in rows, int64 ``(K,)``.
-    #[getter]
-    fn max_duration<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
-        Ok(PyArray1::from_vec(
-            py,
-            self.fitted()?
-                .max_duration
-                .iter()
-                .map(|&m| m as i64)
-                .collect(),
-        ))
-    }
-    /// Mass of each untruncated duration law above its ``max_duration``.
-    #[getter]
-    fn truncated_mass<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        Ok(vec1(py, self.fitted()?.truncated_mass()))
-    }
-    /// Objective (log-likelihood plus log prior) after each EM iteration.
-    #[getter]
-    fn history<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        vec1(py, self.history.clone())
-    }
-    /// Whether EM stopped on ``tol`` before ``max_iter``.
-    #[getter]
-    fn converged(&self) -> bool {
-        self.converged
-    }
-    /// Number of EM iterations run.
-    #[getter]
-    fn n_iter(&self) -> usize {
-        self.n_iter
-    }
-    /// JSON text of this object; ``HiddenSemiMarkovModel.from_json`` reads it back.
-    ///
-    /// Returns
-    /// -------
-    /// str
-    fn to_json(&self) -> PyResult<String> {
-        json(self)
-    }
-    /// HiddenSemiMarkovModel from the text written by ``to_json``.
-    ///
-    /// Parameters
-    /// ----------
-    /// text : str
-    ///
-    /// Returns
-    /// -------
-    /// HiddenSemiMarkovModel
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When ``text`` is not HiddenSemiMarkovModel JSON or describes an invalid HiddenSemiMarkovModel.
-    #[staticmethod]
-    fn from_json(text: &str) -> PyResult<Self> {
-        let m: Self = unjson(text, "HiddenSemiMarkovModel")?;
-        if let Some(h) = &m.model {
+    pub(crate) fn validate_model(&self) -> PyResult<()> {
+        if let Some(h) = &self.model {
             Hsmm::new(
                 h.start.clone(),
                 h.transition.clone(),
@@ -1400,17 +598,290 @@ impl PyHiddenSemiMarkovModel {
             )
             .map_err(to_rust)?;
         }
-        Ok(m)
+        Ok(())
     }
-    fn __repr__(&self) -> String {
-        format!(
-            "HiddenSemiMarkovModel(n_states={}, emission={:?}, fitted={})",
-            self.common.n_states,
-            self.common.emission,
-            self.model.is_some()
-        )
+
+    fn family(&self) -> PyResult<DurationFamily> {
+        match self.durations.as_ref().and_then(|d| d.first()) {
+            Some(d) => Ok(family_of_law(&d.law)),
+            None => duration_family(&self.duration),
+        }
     }
 }
+
+crate::hmm::sequence_model_methods!(
+    PyHiddenSemiMarkovModel,
+    Engined,
+    "HiddenSemiMarkovModel",
+    algorithms: ["viterbi", "map"],
+    predict_alg_doc: {
+        /// algorithm : {"viterbi", "map"}
+        ///     Best segmentation, or per-row posterior argmax.
+    },
+    {
+        #[new]
+        #[pyo3(signature = (distributions, durations=None, *, start=None, transition=None, emission="gaussian", duration="geometric", covariance_type="diag", n_symbols=None, n_mix=1, max_duration=None, max_iter=100, tol=1e-6, n_init=1, seed=0, params="sted", init_params=None, start_prior=1.0, transition_prior=1.0, covariance_prior=1e-6, pseudocount=0.0, direction="up", ordering="none"))]
+        #[allow(clippy::too_many_arguments)]
+        fn new(
+            distributions: &Bound<PyAny>,
+            durations: Option<&Bound<PyAny>>,
+            start: Option<&Bound<PyAny>>,
+            transition: Option<&Bound<PyAny>>,
+            emission: &str,
+            duration: &str,
+            covariance_type: &str,
+            n_symbols: Option<usize>,
+            n_mix: usize,
+            max_duration: Option<&Bound<PyAny>>,
+            max_iter: usize,
+            tol: f64,
+            n_init: usize,
+            seed: i128,
+            params: &str,
+            init_params: Option<String>,
+            start_prior: f64,
+            transition_prior: f64,
+            covariance_prior: f64,
+            pseudocount: f64,
+            direction: &str,
+            ordering: &str,
+        ) -> PyResult<Self> {
+            let (k, emissions) = self::distributions(distributions)?;
+            duration_family(duration)?;
+            let durations = opt_map(durations, |o| {
+                o.try_iter()?
+                    .map(|item| duration_of(&item?))
+                    .collect::<PyResult<Vec<_>>>()
+            })?;
+            if let Some(d) = &durations
+                && d.len() != k
+            {
+                return Err(invalid(format!(
+                    "give {k} durations, one per state, not {}",
+                    d.len()
+                )));
+            }
+            let common = Common::build(
+                k,
+                emissions.as_deref(),
+                emission,
+                covariance_type,
+                n_symbols,
+                n_mix,
+                max_iter,
+                tol,
+                n_init,
+                seed,
+                params,
+                init_params,
+                start_prior,
+                transition_prior,
+                covariance_prior,
+                pseudocount,
+                direction,
+                ordering,
+            )?;
+            let max_duration = max_durations(max_duration, k, None)?;
+            let (start, transition) = extract_start_transition(start, transition)?;
+            let model = match (&start, &transition, &emissions, &durations, &max_duration) {
+                (Some(s), Some(t), Some(e), Some(d), Some(m)) => Some(
+                    Hsmm::new(s.clone(), t.clone(), d.clone(), e.clone(), m.clone())
+                        .map_err(to_rust)?,
+                ),
+                _ => None,
+            };
+            Ok(Self {
+                common,
+                duration: duration.to_string(),
+                max_duration,
+                start,
+                transition,
+                emissions,
+                durations,
+                model,
+                history: vec![],
+                converged: false,
+                n_iter: 0,
+            })
+        }
+
+        /// The HSMM equivalent to ``hmm``: geometric durations with ``p = 1 - a_jj`` and the
+        /// transition matrix renormalised off the diagonal.
+        ///
+        /// Parameters
+        /// ----------
+        /// hmm : HiddenMarkovModel
+        ///     A fitted or fully specified model.
+        /// max_duration : int
+        ///     Longest duration of every state.
+        ///
+        /// Returns
+        /// -------
+        /// HiddenSemiMarkovModel
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When ``hmm`` is not fitted, ``max_duration`` is 0, or a state is absorbing.
+        #[staticmethod]
+        #[pyo3(signature = (hmm, *, max_duration))]
+        fn from_hmm(hmm: &PyHiddenMarkovModel, max_duration: usize) -> PyResult<Self> {
+            let h = hmm.fitted()?;
+            let model = Hsmm::from_hmm(h, max_duration).map_err(to_rust)?;
+            Ok(Self {
+                common: Common {
+                    n_states: h.k(),
+                    params: "sted".to_string(),
+                    ..hmm.common().clone()
+                },
+                duration: "geometric".to_string(),
+                max_duration: Some(model.max_duration.clone()),
+                start: Some(model.start.clone()),
+                transition: Some(model.transition.clone()),
+                emissions: Some(model.emissions.clone()),
+                durations: Some(model.durations.clone()),
+                model: Some(model),
+                history: vec![],
+                converged: false,
+                n_iter: 0,
+            })
+        }
+
+        /// EM fit over all holes, with seeded restarts.
+        ///
+        /// Parameters
+        /// ----------
+        /// sequences, holes, labels, allowed, data
+        ///     As in ``HiddenMarkovModel.fit``.
+        ///
+        /// Returns
+        /// -------
+        /// HiddenSemiMarkovModel
+        ///     This model, fitted.
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        ///     When the sequences do not match the emissions or ``labels`` and ``allowed`` leave a row
+        ///     no state.
+        /// ConvergenceError
+        ///     When every restart degenerates.
+        #[pyo3(signature = (sequences, *, holes=None, labels=None, allowed=None, data=None))]
+        fn fit<'py>(
+            mut slf: PyRefMut<'py, Self>,
+            py: Python<'py>,
+            sequences: &Bound<'py, PyAny>,
+            holes: Option<&Bound<'py, PyAny>>,
+            labels: Option<&Bound<'py, PyAny>>,
+            allowed: Option<&Bound<'py, PyAny>>,
+            data: Option<&Bound<'py, PyAny>>,
+        ) -> PyResult<PyRefMut<'py, Self>> {
+            let c = slf.common.clone();
+            let (inp, family) = c.fit_input(
+                slf.emissions.as_deref(),
+                sequences,
+                holes,
+                labels,
+                allowed,
+                data,
+            )?;
+            let dfam = slf.family()?;
+            let max_duration = match &slf.max_duration {
+                Some(m) => m.clone(),
+                None => max_durations(None, c.n_states, Some(&inp.seqs))?.expect("data given"),
+            };
+            let letters = c.init_letters(
+                "sted",
+                &[
+                    ('s', slf.start.is_some()),
+                    ('t', slf.transition.is_some()),
+                    ('e', slf.emissions.is_some()),
+                    ('d', slf.durations.is_some()),
+                ],
+            );
+            let opts = c.fit_options(&letters)?;
+            let (start, transition, emissions, durations) = (
+                slf.start.clone(),
+                slf.transition.clone(),
+                slf.emissions.clone(),
+                slf.durations.clone(),
+            );
+            let (model, report) = py
+                .detach(|| -> VResult<_> {
+                    let clamps = inp.clamps.as_deref();
+                    let mut stream = Stream::new(c.seed, &[tag::INIT, 0]);
+                    let mut m = Hsmm::initialize(
+                        c.n_states,
+                        &family,
+                        dfam,
+                        &inp.seqs,
+                        clamps,
+                        &opts.priors,
+                        &max_duration,
+                        &mut stream,
+                    )?;
+                    match emissions {
+                        Some(e) => m.emissions = e,
+                        None => set_pseudocount(&mut m.emissions, c.pseudocount),
+                    }
+                    match durations {
+                        Some(d) => m.durations = d,
+                        None => {
+                            for d in &mut m.durations {
+                                d.pseudocount = c.pseudocount;
+                            }
+                        }
+                    }
+                    if let Some(s) = start {
+                        m.start = s;
+                    }
+                    if let Some(t) = transition {
+                        m.transition = t;
+                    }
+                    let mut m = Hsmm::new(
+                        m.start,
+                        m.transition,
+                        m.durations,
+                        m.emissions,
+                        m.max_duration,
+                    )?;
+                    let report = m.fit(&family, dfam, &inp.seqs, clamps, &opts)?;
+                    Ok((m, report))
+                })
+                .map_err(to_rust)?;
+            slf.history = report.history;
+            slf.converged = report.converged;
+            slf.n_iter = report.n_iter;
+            slf.model = Some(model);
+            Ok(slf)
+        }
+
+        /// Duration law of each state: ``Geometric``, ``ShiftedPoisson``, ``NegativeBinomial`` or
+        /// ``EmpiricalDuration``.
+        #[getter]
+        fn durations<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+            let d = &self.fitted()?.durations;
+            PyList::new(
+                py,
+                d.iter()
+                    .map(|d| duration_py(py, d))
+                    .collect::<PyResult<Vec<_>>>()?,
+            )
+        }
+
+        /// Longest duration per state in rows, int64 ``(K,)``.
+        #[getter]
+        fn max_duration<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+            Ok(vec1_i64(py, self.fitted()?.max_duration.iter().copied()))
+        }
+
+        /// Mass of each untruncated duration law above its ``max_duration``.
+        #[getter]
+        fn truncated_mass<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+            Ok(vec1(py, self.fitted()?.truncated_mass()))
+        }
+    }
+);
 
 /// Fits models with each number of states and tabulates information criteria and
 /// cross-validated log-likelihood.
@@ -1481,7 +952,6 @@ fn select_states<'py>(
     tol: f64,
     direction: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let seed = crate::args::seed(seed)?;
     let states = states.unwrap_or_else(|| (1..7).collect());
     let clamped = labels.is_some_and(|o| !o.is_none()) || allowed.is_some_and(|o| !o.is_none());
     if clamped && states.len() != 1 {
@@ -1489,52 +959,40 @@ fn select_states<'py>(
             "labels and allowed fix the number of states; give a single entry in states",
         ));
     }
+    let is_hsmm = parse_enum(model, "model", &[("hmm", false), ("hsmm", true)])?;
     let k = states.first().copied().unwrap_or(1);
-    let common = Common {
-        n_states: k,
-        emission: emission_name(emission)?,
-        covariance_type: self::covariance_type(covariance_type)?,
+    let common = Common::build(
+        k,
+        None,
+        emission,
+        covariance_type,
         n_symbols,
         n_mix,
         max_iter,
         tol,
         n_init,
         seed,
-        params: if model == "hsmm" { "sted" } else { "ste" }.to_string(),
-        init_params: None,
-        start_prior: 1.0,
-        transition_prior: 1.0,
-        covariance_prior: 1e-6,
-        pseudocount: 0.0,
-        direction: self::direction(direction)?,
-        ordering: "none".to_string(),
-    };
-    let inp = input(
-        sequences,
-        holes,
-        labels,
-        allowed,
-        data,
-        common.direction,
+        if is_hsmm { "sted" } else { "ste" },
         None,
-        k,
-        common.categorical(),
+        1.0,
+        1.0,
+        1e-6,
+        0.0,
+        direction,
+        "none",
     )?;
-    let kind = match model {
-        "hmm" => ModelKind::Hmm,
-        "hsmm" => ModelKind::Hsmm {
+    let (inp, family) = common.fit_input(None, sequences, holes, labels, allowed, data)?;
+    let kind = if is_hsmm {
+        ModelKind::Hsmm {
             duration: duration_family(duration)?,
             max_duration,
-        },
-        _ => {
-            return Err(invalid(format!(
-                "model must be \"hmm\" or \"hsmm\", not {model:?}"
-            )));
         }
+    } else {
+        ModelKind::Hmm
     };
     let spec = SelectionSpec {
         states,
-        family: common.family(None, &inp.seqs)?,
+        family,
         kind,
         fit: common.fit_options(&common.params)?,
         cv_folds,
@@ -1542,17 +1000,17 @@ fn select_states<'py>(
     let t = py
         .detach(|| select(&inp.seqs, inp.clamps.as_deref(), &spec))
         .map_err(to_rust)?;
-    let ints = |v: &[usize]| PyArray1::from_vec(py, v.iter().map(|&x| x as i64).collect());
-    let d = PyDict::new(py);
-    d.set_item("states", ints(&t.states))?;
-    d.set_item("log_likelihood", vec1(py, t.log_likelihood))?;
-    d.set_item("n_params", ints(&t.n_params))?;
-    d.set_item("aic", vec1(py, t.aic))?;
-    d.set_item("bic", vec1(py, t.bic))?;
-    d.set_item("icl", vec1(py, t.icl))?;
-    d.set_item("cv_log_likelihood", vec1(py, t.cv_log_likelihood))?;
-    d.set_item("cv_per_step", vec1(py, t.cv_per_step))?;
-    Ok(d)
+    py_dict!(
+        py,
+        "states" => vec1_i64(py, t.states),
+        "log_likelihood" => vec1(py, t.log_likelihood),
+        "n_params" => vec1_i64(py, t.n_params),
+        "aic" => vec1(py, t.aic),
+        "bic" => vec1(py, t.bic),
+        "icl" => vec1(py, t.icl),
+        "cv_log_likelihood" => vec1(py, t.cv_log_likelihood),
+        "cv_per_step" => vec1(py, t.cv_per_step),
+    )
 }
 
 pub fn register(m: &Bound<PyModule>) -> PyResult<()> {

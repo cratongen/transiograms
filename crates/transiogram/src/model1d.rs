@@ -1,4 +1,7 @@
 use serde::{Deserialize, Serialize};
+use transiograms_core::error::check_positive;
+use transiograms_core::matrix::{check_probabilities, normalise_rows};
+use transiograms_core::numerics::expm_rate;
 use transiograms_core::{Mat, RateMatrix, Result, invalid};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,33 +56,12 @@ pub enum Model1D {
     },
 }
 
-pub(crate) fn check_proportions(p: &[f64], k: usize) -> Result<()> {
-    if k == 0 || p.len() != k {
-        return invalid(format!("give {k} proportions, not {}", p.len()));
-    }
-    if let Some(i) = p.iter().position(|&v| !(v > 0.0 && v.is_finite())) {
-        return invalid(format!("proportion {i} = {} must be positive", p[i]));
-    }
-    let sum: f64 = p.iter().sum();
-    if (sum - 1.0).abs() > 1e-12 {
-        return invalid(format!("proportions sum to {sum}, not 1"));
-    }
-    Ok(())
-}
-
 /// `T(-h) = D^-1 T(h)^T D`, rows renormalised.
 pub(crate) fn reverse(t: &Mat, p: &[f64]) -> Mat {
     let k = t.nrows();
     let mut r = Mat::from_fn(k, k, |i, j| p[j] * t[(j, i)] / p[i]);
     normalise_rows(&mut r);
     r
-}
-
-fn normalise_rows(t: &mut Mat) {
-    for mut row in t.row_iter_mut() {
-        let sum: f64 = row.iter().sum();
-        row /= sum;
-    }
 }
 
 fn entrywise_raw(p: &[f64], entries: &[Option<Entry>], complement: &[usize], h: f64) -> Mat {
@@ -114,7 +96,7 @@ impl Model1D {
         max_lag: f64,
     ) -> Result<Self> {
         let k = proportions.len();
-        check_proportions(&proportions, k)?;
+        check_probabilities(&proportions, k)?;
         if entries.len() != k * k {
             return invalid(format!(
                 "give k * k = {} entries, not {}",
@@ -134,11 +116,7 @@ impl Model1D {
                 complement[i]
             ));
         }
-        if !(max_lag > 0.0 && max_lag.is_finite()) {
-            return invalid(format!(
-                "max_lag must be positive and finite, got {max_lag}"
-            ));
-        }
+        check_positive(max_lag, "max_lag")?;
         for i in 0..k {
             for j in 0..k {
                 match (&entries[i * k + j], j == complement[i]) {
@@ -205,9 +183,7 @@ impl Model1D {
             return reverse(&self.transition(-h), self.proportions());
         }
         match self {
-            Model1D::Markov { rates, .. } => {
-                transiograms_core::numerics::expm_rate(rates.matrix(), h)
-            }
+            Model1D::Markov { rates, .. } => expm_rate(rates.matrix(), h),
             Model1D::Entrywise {
                 proportions,
                 entries,

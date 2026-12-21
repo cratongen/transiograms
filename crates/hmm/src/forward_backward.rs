@@ -1,10 +1,10 @@
-use transiograms_core::numerics::logsumexp;
+use transiograms_core::numerics::{logsumexp, softmax_in_place};
 use transiograms_core::rng::tag;
 use transiograms_core::{Error, Mat, Result, Stream, invalid, memory};
 
-use crate::emission::Density;
+use crate::emission::{Density, Emission};
 use crate::model::{Hmm, Implementation};
-use crate::sequence::{Clamp, Sequence};
+use crate::sequence::{Clamp, Sequence, check_sequence};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Posterior {
@@ -29,23 +29,39 @@ pub(crate) fn impossible(n: usize, t: usize) -> Error {
     ))
 }
 
+pub(crate) fn compute_emission_logs(
+    emissions: &[Emission],
+    seq: &Sequence,
+    clamp: Option<&Clamp>,
+) -> Mat {
+    let mut dens: Vec<Density> = emissions.iter().map(Density::new).collect();
+    let mut lb = Mat::zeros(seq.t, emissions.len());
+    for t in 0..seq.t {
+        let row = seq.row(t);
+        for (j, dj) in dens.iter_mut().enumerate() {
+            lb[(t, j)] = if clamp.is_some_and(|c| !c.allows(t, j)) {
+                f64::NEG_INFINITY
+            } else {
+                dj.log_density(row)
+            };
+        }
+    }
+    lb
+}
+
+/// Validated `t x K` emission log densities, `-inf` where `clamp` forbids a state.
+pub fn emission_logs(emissions: &[Emission], seq: &Sequence, clamp: Option<&Clamp>) -> Result<Mat> {
+    let Some(first) = emissions.first() else {
+        return invalid("give at least one emission");
+    };
+    check_sequence(seq, clamp, 0, first.dim(), emissions.len(), first.symbols())?;
+    Ok(compute_emission_logs(emissions, seq, clamp))
+}
+
 impl Hmm {
     /// `t x K` emission log densities, `-inf` where the clamp forbids a state.
     pub(crate) fn emission_logs(&self, seq: &Sequence, clamp: Option<&Clamp>) -> Mat {
-        let k = self.k();
-        let mut dens: Vec<Density> = self.emissions.iter().map(Density::new).collect();
-        let mut lb = Mat::zeros(seq.t, k);
-        for t in 0..seq.t {
-            let row = seq.row(t);
-            for (j, dj) in dens.iter_mut().enumerate() {
-                lb[(t, j)] = if clamp.is_some_and(|c| !c.allows(t, j)) {
-                    f64::NEG_INFINITY
-                } else {
-                    dj.log_density(row)
-                };
-            }
-        }
-        lb
+        compute_emission_logs(&self.emissions, seq, clamp)
     }
 
     pub(crate) fn log_start(&self) -> Vec<f64> {
@@ -71,8 +87,8 @@ impl Hmm {
     }
 
     /// Log forward pass returning `ln alpha_t - ln P(x_1..x_t)` (log of the normalised
-    /// forward vector), the shifted emissions and `ln L`.
-    pub(crate) fn forward_log(&self, lb: &Mat, n: usize) -> Result<(Mat, Mat, f64)> {
+    /// forward vector), the shifted emissions and `ln L`; `Err(t)` names the first dead step.
+    fn forward_log_raw(&self, lb: &Mat) -> std::result::Result<(Mat, Mat, f64), usize> {
         // Every row is renormalised and emissions are shifted by their row max, so all
         // stored values stay O(1) and long sequences lose no absolute precision; ln L is
         // the sum of the per-step shifts and normalisers.
@@ -97,7 +113,7 @@ impl Hmm {
             }
             let s = logsumexp(&row);
             if s == f64::NEG_INFINITY {
-                return Err(impossible(n, t));
+                return Err(t);
             }
             for j in 0..k {
                 la[(t, j)] = row[j] - s;
@@ -105,6 +121,10 @@ impl Hmm {
             ll += s + m[t];
         }
         Ok((la, ls, ll))
+    }
+
+    pub(crate) fn forward_log(&self, lb: &Mat, n: usize) -> Result<(Mat, Mat, f64)> {
+        self.forward_log_raw(lb).map_err(|t| impossible(n, t))
     }
 
     fn fb_log(&self, lb: &Mat, n: usize) -> Result<Pass> {
@@ -283,6 +303,15 @@ impl Hmm {
         }
     }
 
+    /// As `log_likelihood` in log space, but an impossible sequence scores `-inf` instead of raising.
+    pub fn log_likelihood_or_neg_inf(&self, seq: &Sequence, clamp: Option<&Clamp>) -> Result<f64> {
+        self.check(seq, clamp, 0)?;
+        let lb = self.emission_logs(seq, clamp);
+        Ok(self
+            .forward_log_raw(&lb)
+            .map_or(f64::NEG_INFINITY, |(_, _, ll)| ll))
+    }
+
     pub fn posterior(
         &self,
         seq: &Sequence,
@@ -311,31 +340,16 @@ impl Hmm {
         index: u64,
     ) -> Result<Vec<Vec<u32>>> {
         self.check(seq, clamp, 0)?;
-        let bytes = seq
-            .t
-            .checked_mul(size_of::<u32>())
-            .and_then(|b| b.checked_add(size_of::<Vec<u32>>()))
-            .and_then(|b| b.checked_mul(n));
-        match bytes {
-            Some(b) => memory::check(b as u64, None, &format!("{n} posterior paths"))?,
-            None => {
-                return invalid(format!(
-                    "{n} posterior paths of {} steps overflow usize",
-                    seq.t
-                ));
-            }
-        }
+        let bytes = memory::product(&[seq.t as u64, size_of::<u32>() as u64])
+            .and_then(|b| memory::sum(&[b, size_of::<Vec<u32>>() as u64]))
+            .and_then(|b| memory::product(&[b, n as u64]));
+        memory::check_opt(bytes, None, &format!("{n} posterior paths"))?;
         let lb = self.emission_logs(seq, clamp);
         let (la, _, _) = self.forward_log(&lb, 0)?;
         let lat = self.log_transition();
         let (tn, k) = la.shape();
         let mut stream = Stream::new(seed, &[tag::SAMPLE, index]);
         let mut w = vec![0.0; k];
-        let draw = |stream: &mut Stream, w: &mut [f64]| {
-            let m = w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            w.iter_mut().for_each(|v| *v = (*v - m).exp());
-            stream.categorical(w)
-        };
         Ok((0..n)
             .map(|_| {
                 let mut path = vec![0u32; tn];
@@ -348,7 +362,8 @@ impl Hmm {
                                 0.0
                             };
                     }
-                    path[t] = draw(&mut stream, &mut w) as u32;
+                    softmax_in_place(&mut w);
+                    path[t] = stream.categorical(&w) as u32;
                 }
                 path
             })

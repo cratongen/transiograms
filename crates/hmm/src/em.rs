@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 
 use rayon::prelude::*;
+use transiograms_core::error::check_non_negative;
 use transiograms_core::nalgebra::Cholesky;
 use transiograms_core::numerics::{gth_stationary, logsumexp};
 use transiograms_core::rng::tag;
-use transiograms_core::{Mat, Result, Stream, convergence, invalid};
+use transiograms_core::{Error, Mat, Result, Stream, convergence, invalid};
 
 use crate::emission::{
     Categorical, CovarianceType, Emission, Family, GaussDensity, Gaussian, GaussianMixture,
@@ -15,6 +16,189 @@ use crate::init::{check_data, initial_emissions, label_counts};
 use crate::model::{FitOptions, FitReport, Hmm, Ordering, n_observed, validate_emissions};
 use crate::sequence::{Clamp, Sequence, pooled_moments};
 
+pub fn validate_fit_options(opts: &FitOptions, family: &Family) -> Result<()> {
+    opts.priors.validate()?;
+    check_non_negative(opts.tol, "tol")?;
+    if opts.ordering == Ordering::Mean && matches!(family, Family::Categorical { .. }) {
+        return invalid("ordering by mean needs continuous emissions; use occupancy");
+    }
+    Ok(())
+}
+
+/// Best restart by final objective, lowest restart index on ties.
+pub fn pick_best<M>(results: Vec<Result<(M, FitReport)>>) -> Result<(M, FitReport)> {
+    let mut best: Option<(M, FitReport)> = None;
+    for res in results {
+        let (m, rep) = res?;
+        let obj = rep.history.last().copied().unwrap_or(f64::NEG_INFINITY);
+        if best
+            .as_ref()
+            .is_none_or(|(_, b)| obj > b.history.last().copied().unwrap_or(f64::NEG_INFINITY))
+        {
+            best = Some((m, rep));
+        }
+    }
+    Ok(best.expect("at least one restart"))
+}
+
+/// Dirichlet-prior MAP update on the support of `current` (`current[j] > 0`).
+/// Returns `None` if `require_count` is set and no count falls on the support, or if total <= 0.
+pub fn update_simplex(
+    current: &[f64],
+    counts: &[f64],
+    prior: f64,
+    require_count: bool,
+) -> Option<Vec<f64>> {
+    if require_count
+        && current
+            .iter()
+            .zip(counts)
+            .filter_map(|(&p, &c)| (p > 0.0).then_some(c))
+            .sum::<f64>()
+            <= 0.0
+    {
+        return None;
+    }
+    let num: Vec<f64> = current
+        .iter()
+        .zip(counts)
+        .map(|(&p, &c)| {
+            if p > 0.0 {
+                (c + prior - 1.0).max(0.0)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let total: f64 = num.iter().sum();
+    (total > 0.0).then(|| num.into_iter().map(|x| x / total).collect())
+}
+
+pub fn update_transition(transition: &mut Mat, xi: &Mat, prior: f64, require_count: bool) {
+    for i in 0..transition.nrows() {
+        let row: Vec<f64> = transition.row(i).iter().copied().collect();
+        let counts: Vec<f64> = xi.row(i).iter().copied().collect();
+        if let Some(updated) = update_simplex(&row, &counts, prior, require_count) {
+            for (j, v) in updated.into_iter().enumerate() {
+                transition[(i, j)] = v;
+            }
+        }
+    }
+}
+
+/// Parallel M-step for all states' emissions given per-sequence `t x K` occupancies.
+pub fn update_emissions(
+    emissions: &[Emission],
+    data: &[Sequence],
+    gammas: &[&Mat],
+    eps: f64,
+    v: &[f64],
+) -> Result<Vec<Emission>> {
+    emissions
+        .par_iter()
+        .enumerate()
+        .map(|(j, e)| {
+            let w: Vec<Vec<f64>> = gammas
+                .iter()
+                .map(|g| g.column(j).iter().copied().collect())
+                .collect();
+            update_emission(e, j, data, &w, eps, v)
+        })
+        .collect()
+}
+
+pub fn emission_mean_key(emissions: &[Emission]) -> Result<Vec<f64>> {
+    emissions
+        .iter()
+        .map(|e| match e {
+            Emission::Gaussian(g) => Ok(g.mean[0]),
+            Emission::Mixture(m) => Ok(m
+                .weights
+                .iter()
+                .zip(&m.components)
+                .map(|(w, g)| w * g.mean[0])
+                .sum()),
+            Emission::Poisson(p) => Ok(p.rate[0]),
+            Emission::Categorical(_) => {
+                invalid("ordering by mean needs continuous emissions; use occupancy")
+            }
+        })
+        .collect()
+}
+
+/// Ensures `s` is positive definite, adding diagonal jitter `1e-10 * tr(s) / d` if needed.
+pub fn ensure_pd(s: &mut Mat, err: fn(String) -> Error, msg: &str) -> Result<()> {
+    if chol_logdet(s).is_some() {
+        return Ok(());
+    }
+    let d = s.nrows();
+    let jitter = 1e-10 * s.trace() / d as f64;
+    if !(jitter > 0.0 && jitter.is_finite()) {
+        return Err(err(msg.into()));
+    }
+    for a in 0..d {
+        s[(a, a)] += jitter;
+    }
+    if chol_logdet(s).is_none() {
+        return Err(err(msg.into()));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn init_restart(
+    template: Option<&Hmm>,
+    k: usize,
+    family: &Family,
+    data: &[Sequence],
+    clamps: Option<&[Clamp]>,
+    opts: &FitOptions,
+    v: &[f64],
+    stream: &mut Stream,
+) -> Result<Hmm> {
+    let ip = opts.init_params;
+    let (init_s, init_t, init_e) = template.map_or((true, true, true), |_| {
+        (ip.start, ip.transition, ip.emission)
+    });
+    let emissions = match template {
+        Some(t)
+            if !init_e || (t.emissions.len() == k && t.emissions.iter().all(Emission::frozen)) =>
+        {
+            t.emissions.clone()
+        }
+        _ => initial_emissions(k, family, data, clamps, opts.priors.covariance, v, stream)?
+            .into_iter()
+            .enumerate()
+            .map(
+                |(j, e)| match (e, template.and_then(|t| t.emissions.get(j))) {
+                    (_, Some(orig)) if orig.frozen() => orig.clone(),
+                    (Emission::Categorical(mut c), Some(Emission::Categorical(t))) => {
+                        c.pseudocount = t.pseudocount;
+                        Emission::Categorical(c)
+                    }
+                    (e, _) => e,
+                },
+            )
+            .collect(),
+    };
+    validate_emissions(&emissions, k)?;
+    let counts = (init_s || init_t).then(|| label_counts(&emissions, data, clamps, k));
+    let (start, transition) = match (template, counts) {
+        (_, Some((s, tr))) if init_s && init_t => (s, tr),
+        (Some(t), Some((s, tr))) => (
+            if init_s { s } else { t.start.clone() },
+            if init_t { tr } else { t.transition.clone() },
+        ),
+        (Some(t), None) => (t.start.clone(), t.transition.clone()),
+        (None, _) => unreachable!(),
+    };
+    let model = Hmm::new(start, transition, emissions)?;
+    for (n, seq) in data.iter().enumerate() {
+        model.check_sequence(seq, clamps.map(|c| &c[n]), n)?;
+    }
+    Ok(model)
+}
+
 impl Hmm {
     /// Restarts are fit in parallel; restart `r` uses `Stream::new(seed, &[tag::INIT, r])`.
     pub fn fit(
@@ -24,22 +208,36 @@ impl Hmm {
         clamps: Option<&[Clamp]>,
         opts: &FitOptions,
     ) -> Result<FitReport> {
-        opts.priors.validate()?;
-        if !(opts.tol.is_finite() && opts.tol >= 0.0) {
-            return invalid(format!(
-                "tol must be finite and non-negative, not {}",
-                opts.tol
-            ));
-        }
-        let k = self.k();
+        let (model, report) = Self::fit_restarts_with_keys(
+            Some(self),
+            self.k(),
+            family,
+            data,
+            clamps,
+            opts,
+            &[tag::INIT],
+        )?;
+        *self = model;
+        Ok(report)
+    }
+
+    /// Parallel restarts seeded by `Stream::new(opts.seed, keys ++ [r])`; `template = None`
+    /// initialises all parts from scratch.
+    pub fn fit_restarts_with_keys(
+        template: Option<&Hmm>,
+        k: usize,
+        family: &Family,
+        data: &[Sequence],
+        clamps: Option<&[Clamp]>,
+        opts: &FitOptions,
+        keys: &[u64],
+    ) -> Result<(Hmm, FitReport)> {
+        validate_fit_options(opts, family)?;
         check_data(k, family, data, clamps)?;
-        if opts.ordering == Ordering::Mean && matches!(family, Family::Categorical { .. }) {
-            return invalid("ordering by mean needs continuous emissions; use occupancy");
-        }
         let (_, v) = pooled_moments(data);
         let n_obs = n_observed(data).max(1) as f64;
         let ip = opts.init_params;
-        let restarts = if ip.start || ip.transition || ip.emission {
+        let restarts = if template.is_none() || ip.start || ip.transition || ip.emission {
             opts.n_init.max(1)
         } else {
             1
@@ -47,76 +245,18 @@ impl Hmm {
         let results: Vec<Result<(Hmm, FitReport)>> = (0..restarts)
             .into_par_iter()
             .map(|r| {
-                let mut stream = Stream::new(opts.seed, &[tag::INIT, r as u64]);
-                let model = self.restart_model(family, data, clamps, opts, &v, &mut stream)?;
+                let mut all = keys.to_vec();
+                all.push(r as u64);
+                let mut stream = Stream::new(opts.seed, &all);
+                let model = init_restart(template, k, family, data, clamps, opts, &v, &mut stream)?;
                 let (model, mut report) = model.em(data, clamps, opts, &v, n_obs)?;
                 report.restart = r;
                 Ok((model, report))
             })
             .collect();
-        let mut best: Option<(Hmm, FitReport)> = None;
-        for res in results {
-            let (m, rep) = res?;
-            let obj = *rep.history.last().unwrap_or(&f64::NEG_INFINITY);
-            let better = best
-                .as_ref()
-                .is_none_or(|(_, b)| obj > *b.history.last().unwrap_or(&f64::NEG_INFINITY));
-            if better {
-                best = Some((m, rep));
-            }
-        }
-        let (mut model, report) = best.expect("at least one restart");
+        let (mut model, report) = pick_best(results)?;
         model.reorder(opts.ordering)?;
-        *self = model;
-        Ok(report)
-    }
-
-    fn restart_model(
-        &self,
-        family: &Family,
-        data: &[Sequence],
-        clamps: Option<&[Clamp]>,
-        opts: &FitOptions,
-        v: &[f64],
-        stream: &mut Stream,
-    ) -> Result<Hmm> {
-        let k = self.k();
-        let ip = opts.init_params;
-        let frozen = |j: usize| self.emissions.get(j).is_some_and(Emission::frozen);
-        let emissions = if ip.emission && !(0..k).all(frozen) {
-            let fresh =
-                initial_emissions(k, family, data, clamps, opts.priors.covariance, v, stream)?;
-            fresh
-                .into_iter()
-                .enumerate()
-                .map(|(j, e)| match (e, self.emissions.get(j)) {
-                    _ if frozen(j) => self.emissions[j].clone(),
-                    (Emission::Categorical(mut c), Some(Emission::Categorical(t))) => {
-                        c.pseudocount = t.pseudocount;
-                        Emission::Categorical(c)
-                    }
-                    (e, _) => e,
-                })
-                .collect()
-        } else {
-            self.emissions.clone()
-        };
-        validate_emissions(&emissions, k)?;
-        let (mut start, mut transition) = (self.start.clone(), self.transition.clone());
-        if ip.start || ip.transition {
-            let (s, t) = label_counts(&emissions, data, clamps, k);
-            if ip.start {
-                start = s;
-            }
-            if ip.transition {
-                transition = t;
-            }
-        }
-        let model = Hmm::new(start, transition, emissions)?;
-        for (n, seq) in data.iter().enumerate() {
-            model.check_sequence(seq, clamps.map(|c| &c[n]), n)?;
-        }
-        Ok(model)
+        Ok((model, report))
     }
 
     fn em(
@@ -185,65 +325,22 @@ impl Hmm {
         let k = self.k();
         let (p, pr) = (opts.params, opts.priors);
         if p.start {
-            let mut num = vec![0.0; k];
-            for s in stats {
-                for j in 0..k {
-                    num[j] += s.gamma[(0, j)];
-                }
-            }
-            for j in 0..k {
-                num[j] = if self.start[j] > 0.0 {
-                    num[j] + pr.start - 1.0
-                } else {
-                    0.0
-                };
-            }
-            let total: f64 = num.iter().sum();
-            if total > 0.0 {
-                self.start = num.iter().map(|x| x / total).collect();
+            let counts: Vec<f64> = (0..k)
+                .map(|j| stats.iter().map(|s| s.gamma[(0, j)]).sum())
+                .collect();
+            if let Some(s) = update_simplex(&self.start, &counts, pr.start, false) {
+                self.start = s;
             }
         }
         if p.transition {
-            let mut xi = Mat::zeros(k, k);
-            for s in stats {
-                xi += &s.xi_sum;
-            }
-            for i in 0..k {
-                let occupancy: f64 = (0..k)
-                    .filter(|&j| self.transition[(i, j)] > 0.0)
-                    .map(|j| xi[(i, j)])
-                    .sum();
-                if occupancy <= 0.0 {
-                    continue;
-                }
-                let num: Vec<f64> = (0..k)
-                    .map(|j| {
-                        if self.transition[(i, j)] > 0.0 {
-                            xi[(i, j)] + pr.transition - 1.0
-                        } else {
-                            0.0
-                        }
-                    })
-                    .collect();
-                let total: f64 = num.iter().sum();
-                for j in 0..k {
-                    self.transition[(i, j)] = num[j] / total;
-                }
-            }
+            let xi = stats
+                .iter()
+                .fold(Mat::zeros(k, k), |acc, s| acc + &s.xi_sum);
+            update_transition(&mut self.transition, &xi, pr.transition, true);
         }
         if p.emission {
-            let eps = pr.covariance;
-            let updated: Vec<Result<Emission>> = (0..k)
-                .into_par_iter()
-                .map(|j| {
-                    let w: Vec<Vec<f64>> = stats
-                        .iter()
-                        .map(|s| s.gamma.column(j).iter().copied().collect())
-                        .collect();
-                    update_emission(&self.emissions[j], j, data, &w, eps, v)
-                })
-                .collect();
-            self.emissions = updated.into_iter().collect::<Result<_>>()?;
+            let gammas: Vec<&Mat> = stats.iter().map(|s| &s.gamma).collect();
+            self.emissions = update_emissions(&self.emissions, data, &gammas, pr.covariance, v)?;
         }
         Ok(())
     }
@@ -252,23 +349,7 @@ impl Hmm {
         let k = self.k();
         let key: Vec<f64> = match ordering {
             Ordering::None => return Ok(()),
-            Ordering::Mean => self
-                .emissions
-                .iter()
-                .map(|e| match e {
-                    Emission::Gaussian(g) => Ok(g.mean[0]),
-                    Emission::Mixture(m) => Ok(m
-                        .weights
-                        .iter()
-                        .zip(&m.components)
-                        .map(|(w, g)| w * g.mean[0])
-                        .sum()),
-                    Emission::Poisson(p) => Ok(p.rate[0]),
-                    Emission::Categorical(_) => {
-                        invalid("ordering by mean needs continuous emissions; use occupancy")
-                    }
-                })
-                .collect::<Result<_>>()?,
+            Ordering::Mean => emission_mean_key(&self.emissions)?,
             Ordering::Occupancy => gth_stationary(&self.transition)?
                 .iter()
                 .map(|p| -p)
@@ -341,12 +422,7 @@ pub fn update_emission(
         Emission::Gaussian(g) => Emission::Gaussian(update_gaussian(g, data, w, eps, v, state)?),
         Emission::Mixture(mix) => {
             let nm = mix.components.len();
-            let mut dens: Vec<(f64, GaussDensity)> = mix
-                .weights
-                .iter()
-                .zip(&mix.components)
-                .map(|(wt, g)| (wt.ln(), GaussDensity::new(g)))
-                .collect();
+            let mut dens = GaussDensity::from_mixture(mix);
             let mut r: Vec<Vec<Vec<f64>>> = vec![Vec::with_capacity(data.len()); nm];
             let mut terms = vec![0.0; nm];
             for (seq, ws) in data.iter().zip(w) {
@@ -540,17 +616,11 @@ fn update_gaussian(
             (mean, s)
         }
     };
-    if chol_logdet(&s).is_none() {
-        let jitter = 1e-10 * s.trace() / d as f64;
-        for a in 0..d {
-            s[(a, a)] += jitter;
-        }
-        if jitter.is_nan() || jitter <= 0.0 || chol_logdet(&s).is_none() {
-            return convergence(format!(
-                "covariance of state {state} is not positive definite after jitter"
-            ));
-        }
-    }
+    ensure_pd(
+        &mut s,
+        Error::Convergence,
+        &format!("covariance of state {state} is not positive definite after jitter"),
+    )?;
     Ok(Gaussian {
         mean,
         covariance: s,

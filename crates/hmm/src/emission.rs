@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+use transiograms_core::error::check_non_negative;
 use transiograms_core::nalgebra::Cholesky;
 use transiograms_core::numerics::logsumexp;
 use transiograms_core::special::ln_gamma;
@@ -106,24 +107,15 @@ impl Emission {
         match self {
             Emission::Categorical(c) => {
                 check_simplex(&c.probabilities, "categorical probabilities")?;
-                if !(c.pseudocount.is_finite() && c.pseudocount >= 0.0) {
-                    return invalid(format!(
-                        "pseudocount must be finite and non-negative, not {}",
-                        c.pseudocount
-                    ));
-                }
-                Ok(())
+                check_non_negative(c.pseudocount, "pseudocount")
             }
             Emission::Gaussian(g) => g.validate(),
             Emission::Poisson(p) => {
                 if p.rate.is_empty() {
                     return invalid("a Poisson emission needs at least one rate");
                 }
-                if p.rate.iter().any(|r| !(r.is_finite() && *r >= 0.0)) {
-                    return invalid(format!(
-                        "Poisson rates must be finite and non-negative: {:?}",
-                        p.rate
-                    ));
+                for &r in &p.rate {
+                    check_non_negative(r, "Poisson rate")?;
                 }
                 Ok(())
             }
@@ -219,7 +211,7 @@ pub(crate) fn cov_params(ct: CovarianceType, d: usize) -> usize {
     }
 }
 
-pub(crate) fn check_simplex(p: &[f64], what: &str) -> Result<()> {
+pub fn check_simplex(p: &[f64], what: &str) -> Result<()> {
     if p.is_empty() {
         return invalid(format!("{what} must not be empty"));
     }
@@ -270,6 +262,14 @@ impl<'a> GaussDensity<'a> {
         }
     }
 
+    pub(crate) fn from_mixture(m: &'a GaussianMixture) -> Vec<(f64, Self)> {
+        m.weights
+            .iter()
+            .zip(&m.components)
+            .map(|(w, g)| (w.ln(), Self::new(g)))
+            .collect()
+    }
+
     pub(crate) fn log_density(&mut self, x: &[f64]) -> f64 {
         let d = x.len();
         let obs = observed(x);
@@ -310,13 +310,7 @@ impl<'a> Density<'a> {
             }
             Emission::Gaussian(g) => Density::Gaussian(GaussDensity::new(g)),
             Emission::Poisson(p) => Density::Poisson(p),
-            Emission::Mixture(m) => Density::Mixture(
-                m.weights
-                    .iter()
-                    .zip(&m.components)
-                    .map(|(w, g)| (w.ln(), GaussDensity::new(g)))
-                    .collect(),
-            ),
+            Emission::Mixture(m) => Density::Mixture(GaussDensity::from_mixture(m)),
         }
     }
 

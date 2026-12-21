@@ -2,14 +2,12 @@ use std::mem::size_of;
 
 use rayon::prelude::*;
 use transiograms_core::rng::{splitmix, tag};
-use transiograms_core::{
-    Code, Grid, MISSING, Mat, Realizations, Result, Snapped, Stream, invalid, memory,
-};
+use transiograms_core::{Code, Grid, MISSING, Realizations, Result, Snapped, Stream, memory};
 use transiograms_transiogram::{Table, TransitionModel};
 
 use crate::conditional::resolve;
 use crate::search::Search;
-use crate::{Neighbourhood, Options, product, sum};
+use crate::{Neighbourhood, Options};
 
 const WHAT: &str = "MCRF simulation";
 const ROUNDS: usize = 6;
@@ -59,40 +57,39 @@ pub fn simulate(
     let n_cells = grid.n_cells();
     let n = opts.n_realizations;
     let (n64, k64) = (n as u64, k as u64);
-    let codes_bytes = product(&[n64, n_cells as u64, size_of::<Code>() as u64], WHAT)?;
-    let fixed = sum(&[codes_bytes, product(&[n64, 8], WHAT)?], WHAT)?;
-    memory::check(fixed, opts.memory, WHAT)?;
+    let fixed = (|| {
+        let codes = memory::product(&[n64, n_cells as u64, size_of::<Code>() as u64])?;
+        memory::sum(&[codes, memory::product(&[n64, 8])?])
+    })();
+    memory::check_opt(fixed, opts.memory, WHAT)?;
 
-    let table = model.table(grid, opts.closeness_limit, opts.memory)?;
+    let table = crate::prepare_table(model, grid, opts)?;
     let m = table.offsets.len();
-    if m >= u32::MAX as usize {
-        return invalid(format!(
-            "{m} table offsets exceed the {} supported",
-            u32::MAX
-        ));
-    }
-    let (m64, kk) = (m as u64, k64 * k64 * 8);
-    let offset_bytes = size_of::<[i64; 3]>() as u64;
-    let converting = product(
-        &[m64, offset_bytes + size_of::<Mat>() as u64 + 2 * kk],
-        WHAT,
-    )?;
-    let sectors = if grid.is_2d() { 4 } else { 8 };
+    let (m64, offset_bytes) = (m as u64, size_of::<[i64; 3]>() as u64);
     let found = match opts.neighbourhood {
-        Neighbourhood::Sectors => sectors,
+        Neighbourhood::Sectors if grid.is_2d() => 4,
+        Neighbourhood::Sectors => 8,
         Neighbourhood::Nearest(q) => q,
     }
     .min(m) as u64;
-    let scratch = found * size_of::<(u32, Code)>() as u64 + k64 * 8;
-    let running = sum(
-        &[
-            fixed,
-            product(&[m64, offset_bytes + kk + 1], WHAT)?,
-            product(&[n64, scratch], WHAT)?,
-        ],
-        WHAT,
-    )?;
-    memory::check(running.max(converting), opts.memory, WHAT)?;
+    let peak = (|| {
+        let kk = memory::product(&[k64, k64, 8])?;
+        let scratch = memory::sum(&[
+            memory::product(&[found, size_of::<(u32, Code)>() as u64])?,
+            memory::product(&[k64, 8])?,
+        ])?;
+        let converting = memory::sum(&[
+            table.bytes().saturating_sub(memory::product(&[m64, 8])?),
+            memory::product(&[m64, kk])?,
+        ])?;
+        let running = memory::sum(&[
+            fixed?,
+            memory::product(&[m64, memory::sum(&[offset_bytes, kk, 1])?])?,
+            memory::product(&[n64, scratch])?,
+        ])?;
+        Some(running.max(converting))
+    })();
+    memory::check_opt(peak, opts.memory, WHAT)?;
 
     let Table {
         offsets,
@@ -114,7 +111,7 @@ pub fn simulate(
         .enumerate()
         .for_each(|(r, codes)| {
             let r = r as u64;
-            crate::place_hard(hard, codes);
+            hard.write_to(codes);
             let path = Path::new(n_cells, &mut Stream::new(opts.seed, &[r, tag::PATH]));
             let mut draw = Stream::new(opts.seed, &[r, tag::DRAW]);
             let mut found = Vec::with_capacity(search.capacity());

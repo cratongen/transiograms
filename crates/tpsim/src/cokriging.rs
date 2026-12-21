@@ -1,6 +1,8 @@
 use std::borrow::Borrow;
 
 use rayon::prelude::*;
+use transiograms_core::error::check_non_negative;
+use transiograms_core::numerics::argmax;
 use transiograms_core::{Code, Grid, MISSING, Mat, Prediction, Result, Snapped, invalid, memory};
 use transiograms_transiogram::TransitionModel;
 
@@ -30,7 +32,7 @@ where
     B: Borrow<Mat>,
 {
     let k = p.len();
-    let q = (0..k).fold(0, |m, j| if p[j] > p[m] { j } else { m });
+    let q = argmax(p.iter().copied());
     let keep: Vec<usize> = (0..n * k)
         .filter(|&i| i / k == free || i % k != q)
         .collect();
@@ -119,11 +121,7 @@ pub fn cokrige(
     svd_cutoff: f64,
 ) -> Result<Vec<f64>> {
     let k = model.k();
-    if !(svd_cutoff.is_finite() && svd_cutoff >= 0.0) {
-        return invalid(format!(
-            "svd_cutoff must be finite and non-negative, got {svd_cutoff}"
-        ));
-    }
+    check_non_negative(svd_cutoff, "svd_cutoff")?;
     if let Some((i, (_, c))) = data.iter().enumerate().find(|(_, d)| d.1 as usize >= k) {
         return invalid(format!(
             "datum {i} has code {c}, not one of the model's {k} categories"
@@ -209,14 +207,13 @@ pub fn predict(
     let n_cells = grid.n_cells();
     let budget = opts.memory.or_else(memory::available_bytes);
     let per_cell = (k * size_of::<f64>() + 2 * size_of::<Code>() + size_of::<f64>()) as u64;
-    let cells = (n_cells as u64).saturating_mul(per_cell);
-    memory::check(cells, budget, "tp_cokriging probabilities")?;
-    let (table, max_data) = crate::search_table(model, grid, opts, budget, cells)?;
+    let cells = memory::product(&[n_cells as u64, per_cell]);
+    memory::check_opt(cells, budget, "tp_cokriging probabilities")?;
+    let (table, max_data) =
+        crate::search_table(model, grid, opts, budget, cells.unwrap_or(u64::MAX))?;
     let nb = Neighbourhood::new(model, grid, &table);
     let mut informed = vec![MISSING; n_cells];
-    for (&cell, &code) in hard.cells.iter().zip(&hard.codes) {
-        informed[cell] = code;
-    }
+    hard.write_to(&mut informed);
     let Some(total) = n_cells.checked_mul(k) else {
         return invalid(format!(
             "{n_cells} cells of {k} probabilities overflow the address space"
