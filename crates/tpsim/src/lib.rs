@@ -105,20 +105,27 @@ pub(crate) fn check_svd_cutoff(svd_cutoff: f64) -> Result<()> {
     Ok(())
 }
 
-/// Peak bytes of one cokriging system with `n` data: the reduced matrix, the copy the SVD
-/// bidiagonalises, U and V^T, plus right-hand sides, solutions, index vectors and the search list.
+/// Peak bytes of one cokriging workspace with `n` data: the transposed reduced system `AT`, its
+/// LU copy, optional SVD fallback buffers, vectors, search list, and direct-mapped out-of-table
+/// lag cache.
 pub(crate) fn system_bytes(n: usize, k: usize) -> u64 {
     let m = (n as u64).saturating_mul(k as u64);
+    let cache = if n >= 2 {
+        cokriging::CokrigingWorkspace::cache_bytes(k)
+    } else {
+        0
+    };
     m.saturating_mul(m)
-        .saturating_mul(4 * 8)
+        .saturating_mul(6 * 8)
         .saturating_add(m.saturating_mul(16 * (k as u64 + 1) * 8))
-        .saturating_add((n as u64).saturating_mul(size_of::<([i64; 3], Code)>() as u64))
+        .saturating_add((n as u64).saturating_mul(size_of::<(usize, [i64; 3], Code)>() as u64))
+        .saturating_add(cache)
         .saturating_add(1 << 12)
 }
 
 /// The search table, built within what `held` bytes leave of `budget`, and `max_data` capped at
-/// its length (the search never returns more), after checking that `held`, the table, its index
-/// and one cokriging system per thread fit in `budget`.
+/// its length (the search never returns more), after checking that `held`, the table, its
+/// neighbourhood structures and one cokriging workspace per thread fit in `budget`.
 pub(crate) fn search_table(
     model: &TransitionModel,
     grid: &Grid,
@@ -132,12 +139,11 @@ pub(crate) fn search_table(
         budget.map(|b| b.saturating_sub(held)),
     )?;
     let n = opts.max_data.min(table.offsets.len());
-    let buckets = (table.offsets.len() * 8 / 7 + 1).next_power_of_two().max(8);
-    let index_bytes = (buckets * (size_of::<([i64; 3], usize)>() + 1) + 64) as u64;
+    let nb_bytes = search::Neighbourhood::estimate_bytes(&table, model.k());
     let threads = rayon::current_num_threads() as u64;
     let needed = held
         .saturating_add(table.bytes())
-        .saturating_add(index_bytes)
+        .saturating_add(nb_bytes)
         .saturating_add(threads.saturating_mul(system_bytes(n, model.k())));
     memory::check(needed, budget, "tpsim search table and cokriging systems")?;
     Ok((table, n))
