@@ -3,11 +3,14 @@
 
 use std::mem::size_of;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use transiograms_core::codes::check_codes;
 use transiograms_core::{Grid, MISSING, Mat, Realizations, Result, invalid, memory};
 
-use crate::{TransitionModel, on_grid};
+use crate::TransitionModel;
+use crate::experimental::{on_grid_counts_par_into, on_grid_counts_seq_into};
+use crate::model1d::{mat_to_rm, matmul_rm, normalise_rows_rm, rm_to_mat};
 
 /// Standard errors below this count as this value in [`FitQuality::max_standard_errors`].
 pub const SE_FLOOR: f64 = 1e-3;
@@ -138,53 +141,129 @@ pub fn fit_quality(
     });
     memory::check_opt(needed, None, "fit-quality report")?;
     let m = m.unwrap() as usize;
+    let kk = k * k;
+    let chunk_len = cells.max(1);
 
-    let active = |c: usize| mask.is_none_or(|m| m[c]);
-    let mut proportions = vec![0.0; n * k];
-    for (r, codes) in sims.codes.chunks_exact(cells.max(1)).enumerate() {
-        let row = &mut proportions[r * k..(r + 1) * k];
-        let mut total = 0.0;
-        for (c, &code) in codes.iter().enumerate() {
-            if code != MISSING && active(c) {
-                row[code as usize] += 1.0;
-                total += 1.0;
+    let mut proportions = vec![0.0f64; n * k];
+    let mut all_probs = vec![0.0f64; n * m * kk];
+
+    let process_realization = |codes: &[transiograms_core::Code],
+                               prop_row: &mut [f64],
+                               prob_slice: &mut [f64],
+                               use_par_grid: bool| {
+        let mut total = 0.0f64;
+        if let Some(msk) = mask {
+            for (&code, &active) in codes.iter().zip(msk.iter()) {
+                if active && code != MISSING {
+                    prop_row[code as usize] += 1.0;
+                    total += 1.0;
+                }
+            }
+        } else {
+            for &code in codes {
+                if code != MISSING {
+                    prop_row[code as usize] += 1.0;
+                    total += 1.0;
+                }
             }
         }
-        row.iter_mut().for_each(|v| *v /= total);
+        prop_row.iter_mut().for_each(|v| *v /= total);
+
+        let mut counts_buf = vec![0u64; n_lags * kk];
+        for (dir_idx, &d) in directions.iter().enumerate() {
+            if use_par_grid {
+                on_grid_counts_par_into(codes, grid, mask, d, n_lags, k, &mut counts_buf);
+            } else {
+                on_grid_counts_seq_into(codes, grid, mask, d, n_lags, k, &mut counts_buf);
+            }
+            for l in 0..n_lags {
+                let c_mat = &counts_buf[l * kk..(l + 1) * kk];
+                let off = dir_idx * n_lags + l;
+                let p_mat = &mut prob_slice[off * kk..(off + 1) * kk];
+                for i in 0..k {
+                    let c_row = &c_mat[i * k..(i + 1) * k];
+                    let p_row = &mut p_mat[i * k..(i + 1) * k];
+                    let row_sum: u64 = c_row.iter().sum();
+                    if row_sum > 0 {
+                        let denom = row_sum as f64;
+                        for j in 0..k {
+                            p_row[j] = c_row[j] as f64 / denom;
+                        }
+                    } else {
+                        p_row.fill(f64::NAN);
+                    }
+                }
+            }
+        }
+    };
+
+    if n == 1 {
+        process_realization(
+            &sims.codes[..chunk_len],
+            &mut proportions,
+            &mut all_probs,
+            true,
+        );
+    } else {
+        proportions
+            .par_chunks_exact_mut(k)
+            .zip(all_probs.par_chunks_exact_mut(m * kk))
+            .zip(sims.codes.par_chunks_exact(chunk_len))
+            .for_each(|((prop_row, prob_slice), codes)| {
+                process_realization(codes, prop_row, prob_slice, false);
+            });
     }
 
     let mut offsets = Vec::with_capacity(m);
-    let mut per: Vec<Vec<Mat>> = Vec::with_capacity(m);
+    let mut model_t = Vec::with_capacity(m);
+    let mut t1_rm = vec![0.0f64; kk];
+    let mut t_cur = vec![0.0f64; kk];
+    let mut t_next = vec![0.0f64; kk];
     for &d in directions {
-        offsets.extend((1..=n_lags as i64).map(|l| d.map(|v| v.saturating_mul(l))));
-        let mut by_lag = vec![Vec::with_capacity(n); n_lags];
-        for codes in sims.codes.chunks_exact(cells.max(1)) {
-            let e = on_grid(codes, grid, mask, d, n_lags, k)?;
-            for (l, p) in e.probabilities.into_iter().enumerate() {
-                by_lag[l].push(p);
+        // l = 1: exact `model.transition(grid.lag(d))`.
+        offsets.push(d);
+        let t1 = model.transition(grid.lag(d));
+        mat_to_rm(&t1, &mut t1_rm);
+        t_cur.copy_from_slice(&t1_rm);
+        model_t.push(t1);
+
+        let mut since_anchor = 0usize;
+        for l in 2..=n_lags as i64 {
+            let off_d = d.map(|v| v.saturating_mul(l));
+            offsets.push(off_d);
+            let exact_mul = d.iter().all(|&v| v.checked_mul(l).is_some());
+            if exact_mul && since_anchor < 64 {
+                matmul_rm(&t_cur, &t1_rm, &mut t_next, k);
+                normalise_rows_rm(&mut t_next, k);
+                model_t.push(rm_to_mat(&t_next, k));
+                t_cur.copy_from_slice(&t_next);
+                since_anchor += 1;
+            } else {
+                let tm = model.transition(grid.lag(off_d));
+                mat_to_rm(&tm, &mut t_cur);
+                model_t.push(tm);
+                since_anchor = 0;
             }
         }
-        per.extend(by_lag);
     }
 
-    let model_t = offsets
-        .iter()
-        .map(|&d| model.transition(grid.lag(d)))
-        .collect();
-    let mut mean = Vec::with_capacity(offsets.len());
-    let mut standard_error = Vec::with_capacity(offsets.len());
-    for ps in &per {
-        let (mut mu, mut se) = (Mat::zeros(k, k), Mat::zeros(k, k));
-        for i in 0..k {
-            for j in 0..k {
-                let (m, s) = mean_se(ps.iter().map(|p| p[(i, j)]));
-                mu[(i, j)] = m;
-                se[(i, j)] = s;
+    // Welford `mean_se` in strict `r = 0..n` order, parallelized across independent offsets.
+    let (mean, standard_error): (Vec<Mat>, Vec<Mat>) = (0..m)
+        .into_par_iter()
+        .map(|off| {
+            let (mut mu, mut se) = (Mat::zeros(k, k), Mat::zeros(k, k));
+            for i in 0..k {
+                for j in 0..k {
+                    let entry = i * k + j;
+                    let (m_val, s_val) =
+                        mean_se((0..n).map(|r| all_probs[(r * m + off) * kk + entry]));
+                    mu[(i, j)] = m_val;
+                    se[(i, j)] = s_val;
+                }
             }
-        }
-        mean.push(mu);
-        standard_error.push(se);
-    }
+            (mu, se)
+        })
+        .unzip();
 
     Ok(FitQuality {
         k,

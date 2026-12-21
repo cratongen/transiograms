@@ -1,9 +1,13 @@
+use std::cell::RefCell;
+use std::ops::Range;
+
+use rayon::prelude::*;
 use transiograms_core::matrix::check_probabilities;
-use transiograms_core::numerics::{golden_section, nelder_mead};
-use transiograms_core::{Mat, RateMatrix, Result, TransitionMatrix, convergence, invalid};
+use transiograms_core::numerics::{PreparedRate, expm_rate_into, golden_section, nelder_mead};
+use transiograms_core::{Mat, ROW_TOL, RateMatrix, Result, TransitionMatrix, convergence, invalid};
 
 use crate::experimental::Experimental;
-use crate::model1d::{Entry, Model1D, Structure};
+use crate::model1d::{Entry, Model1D, Structure, matmul_rm, normalise_rows_rm};
 
 fn check_experimental(exp: &Experimental) -> Result<usize> {
     let n = exp.lags.len();
@@ -82,6 +86,204 @@ fn initial_rates(exp: &Experimental, k: usize) -> Result<RateMatrix> {
     })
 }
 
+struct GroupedRows {
+    lags: Vec<f64>,
+    ranges: Vec<Range<usize>>,
+    row_i: Vec<usize>,
+    row_n: Vec<f64>,
+    row_t: Vec<f64>,
+    k: usize,
+    is_regular: bool,
+}
+
+impl GroupedRows {
+    fn from_rows(rows: &[(f64, usize, f64, Vec<f64>)], k: usize) -> Self {
+        let mut idx_by_lag: Vec<(f64, usize)> =
+            rows.iter().enumerate().map(|(idx, r)| (r.0, idx)).collect();
+        idx_by_lag.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+
+        let mut lags = Vec::new();
+        let mut ranges = Vec::new();
+        let mut row_i = Vec::with_capacity(rows.len());
+        let mut row_n = Vec::with_capacity(rows.len());
+        let mut row_t = Vec::with_capacity(rows.len() * k);
+
+        let mut pos = 0;
+        while pos < idx_by_lag.len() {
+            let h = idx_by_lag[pos].0;
+            let start = row_i.len();
+            while pos < idx_by_lag.len() && idx_by_lag[pos].0 == h {
+                let (_, r_idx) = idx_by_lag[pos];
+                let (_, i, n, ref row) = rows[r_idx];
+                row_i.push(i);
+                row_n.push(n);
+                row_t.extend_from_slice(row);
+                pos += 1;
+            }
+            lags.push(h);
+            ranges.push(start..row_i.len());
+        }
+
+        let is_regular = lags.len() >= 2 && {
+            let step = lags[0];
+            lags.iter()
+                .enumerate()
+                .all(|(idx, &h)| (h - (idx as f64 + 1.0) * step).abs() <= 1e-12 * h)
+        };
+
+        Self {
+            lags,
+            ranges,
+            row_i,
+            row_n,
+            row_t,
+            k,
+            is_regular,
+        }
+    }
+
+    #[inline]
+    fn sse_group(&self, group_idx: usize, t_rm: &[f64]) -> f64 {
+        let k = self.k;
+        let mut acc = 0.0;
+        for r in self.ranges[group_idx].clone() {
+            let i = self.row_i[r];
+            let n = self.row_n[r];
+            let target = &self.row_t[r * k..(r + 1) * k];
+            let pred = &t_rm[i * k..(i + 1) * k];
+            let mut s = 0.0;
+            for j in 0..k {
+                let d = target[j] - pred[j];
+                s += d * d;
+            }
+            acc += n * s;
+        }
+        acc
+    }
+}
+
+/// Builds row-major `q_rm` from unconstrained log-rates `x` with Carle background fill and
+/// validates the exact constraints of `RateMatrix::from_partial` + `RateMatrix::new`.
+#[inline]
+fn fill_and_validate_q_rm(
+    x: &[f64],
+    others: &[usize],
+    p: &[f64],
+    q: usize,
+    inv_pq: f64,
+    k: usize,
+    q_rm: &mut [f64],
+) -> bool {
+    let m = others.len();
+    let mut scale = 0.0f64;
+    for (ii, &i) in others.iter().enumerate() {
+        let row = &mut q_rm[i * k..(i + 1) * k];
+        let x_row = &x[ii * m..(ii + 1) * m];
+        for (jj, &j) in others.iter().enumerate() {
+            let v = x_row[jj].exp();
+            if !v.is_finite() {
+                return false;
+            }
+            scale = scale.max(v);
+            row[j] = if i == j { -v } else { v };
+        }
+    }
+    let tol_neg = -1e-12 * scale;
+    for &i in others {
+        let row = &mut q_rm[i * k..(i + 1) * k];
+        let mut sum = 0.0;
+        for &j in others {
+            sum += row[j];
+        }
+        let v = -sum;
+        if !(v >= tol_neg && v.is_finite()) {
+            return false;
+        }
+        row[q] = v.max(0.0);
+    }
+    let mut q_off = 0.0;
+    for &j in others {
+        let mut sum = 0.0;
+        for &i in others {
+            sum += p[i] * q_rm[i * k + j];
+        }
+        let v = -sum * inv_pq;
+        if !(v >= tol_neg && v.is_finite()) {
+            return false;
+        }
+        let v = v.max(0.0);
+        q_rm[q * k + j] = v;
+        q_off += v;
+    }
+    q_rm[q * k + q] = -q_off;
+
+    let mut scale_all = 0.0f64;
+    for &v in &q_rm[..k * k] {
+        if !v.is_finite() {
+            return false;
+        }
+        scale_all = scale_all.max(v.abs());
+    }
+    let row_tol = ROW_TOL * scale_all;
+    for i in 0..k {
+        let row = &q_rm[i * k..(i + 1) * k];
+        if row[i] >= 0.0 {
+            return false;
+        }
+        let mut sum = 0.0;
+        for &v in row {
+            sum += v;
+        }
+        if sum.abs() > row_tol {
+            return false;
+        }
+    }
+    true
+}
+
+fn eval_grouped_sse(
+    grouped: &GroupedRows,
+    q_rm: &[f64],
+    t1: &mut [f64],
+    t_cur: &mut [f64],
+    t_next: &mut [f64],
+) -> f64 {
+    let k = grouped.k;
+    let n_lags = grouped.lags.len();
+    if n_lags == 1 {
+        expm_rate_into(q_rm, k, grouped.lags[0], t1);
+        return grouped.sse_group(0, t1);
+    }
+    if grouped.is_regular {
+        let step = grouped.lags[0];
+        expm_rate_into(q_rm, k, step, t1);
+        let mut sse = grouped.sse_group(0, t1);
+        t_cur.copy_from_slice(t1);
+        let mut since_anchor = 0usize;
+        for idx in 1..n_lags {
+            if since_anchor < 64 {
+                matmul_rm(t_cur, t1, t_next, k);
+                normalise_rows_rm(t_next, k);
+                since_anchor += 1;
+            } else {
+                expm_rate_into(q_rm, k, grouped.lags[idx], t_next);
+                since_anchor = 0;
+            }
+            sse += grouped.sse_group(idx, t_next);
+            t_cur.copy_from_slice(t_next);
+        }
+        sse
+    } else {
+        let prepared = PreparedRate::from_row_major(q_rm, k);
+        let mut sse = 0.0;
+        for (idx, &h) in grouped.lags.iter().enumerate() {
+            prepared.eval_into(h, t1);
+            sse += grouped.sse_group(idx, t1);
+        }
+        sse
+    }
+}
+
 impl Model1D {
     pub fn fit_markov(
         exp: &Experimental,
@@ -151,27 +353,40 @@ impl Model1D {
         if rows.is_empty() {
             return invalid("the experimental transiogram has no non-empty rows");
         }
-        let mut lags: Vec<f64> = rows.iter().map(|r| r.0).collect();
-        lags.sort_by(f64::total_cmp);
-        lags.dedup();
+        let grouped = GroupedRows::from_rows(&rows, k);
+        let inv_pq = 1.0 / p[q];
+        let kk = k * k;
+        let dyn_ws = if k > 8 {
+            Some(RefCell::new(vec![0.0f64; 4 * kk]))
+        } else {
+            None
+        };
         let objective = |x: &[f64]| -> f64 {
-            let Ok(r) = build(x) else {
-                return f64::INFINITY;
-            };
-            let ts: Vec<Mat> = lags
-                .iter()
-                .map(|&h| r.transition(h).matrix().clone())
-                .collect();
-            rows.iter()
-                .map(|(h, i, n, row)| {
-                    let t = &ts[lags.partition_point(|v| v < h)];
-                    n * row
-                        .iter()
-                        .enumerate()
-                        .map(|(j, v)| (v - t[(*i, j)]).powi(2))
-                        .sum::<f64>()
-                })
-                .sum()
+            if k <= 8 {
+                let mut q_rm = [0.0f64; 64];
+                if !fill_and_validate_q_rm(x, &others, &p, q, inv_pq, k, &mut q_rm[..kk]) {
+                    return f64::INFINITY;
+                }
+                let mut t1 = [0.0f64; 64];
+                let mut t_cur = [0.0f64; 64];
+                let mut t_next = [0.0f64; 64];
+                eval_grouped_sse(
+                    &grouped,
+                    &q_rm[..kk],
+                    &mut t1[..kk],
+                    &mut t_cur[..kk],
+                    &mut t_next[..kk],
+                )
+            } else {
+                let mut ws = dyn_ws.as_ref().expect("k > 8 workspace").borrow_mut();
+                let (q_rm, rest) = ws.split_at_mut(kk);
+                if !fill_and_validate_q_rm(x, &others, &p, q, inv_pq, k, q_rm) {
+                    return f64::INFINITY;
+                }
+                let (t1, rest) = rest.split_at_mut(kk);
+                let (t_cur, t_next) = rest.split_at_mut(kk);
+                eval_grouped_sse(&grouped, q_rm, t1, t_cur, t_next)
+            }
         };
         let m = (k - 1) * (k - 1);
         let max_eval = 2000 * m;
@@ -215,25 +430,50 @@ impl Model1D {
             return invalid("the experimental transiogram has no non-empty rows");
         };
         let (lo, hi) = ((0.01 * first).ln(), (100.0 * last).ln());
-        let mut entries = vec![None; k * k];
+
+        let mut tasks: Vec<(usize, usize, Structure, Vec<(f64, f64, f64)>)> =
+            Vec::with_capacity(k * k.saturating_sub(1));
         for i in 0..k {
             for j in (0..k).filter(|&j| j != complement[i]) {
                 let structure = structures[if structures.len() == 1 { 0 } else { i * k + j }];
+                let samples: Vec<(f64, f64, f64)> = rows
+                    .iter()
+                    .filter(|r| r.1 == i)
+                    .map(|(h, _, n, row)| (*h, *n, row[j]))
+                    .collect();
+                tasks.push((i, j, structure, samples));
+            }
+        }
+
+        let solve_one =
+            |(i, j, structure, samples): &(usize, usize, Structure, Vec<(f64, f64, f64)>)| {
                 let entry = |ln_range: f64| Entry {
-                    structure,
+                    structure: *structure,
                     range: ln_range.exp(),
                     nugget: 0.0,
                 };
                 let loss = |ln_range: f64| {
                     let e = entry(ln_range);
-                    rows.iter()
-                        .filter(|r| r.1 == i)
-                        .map(|(h, _, n, row)| n * (row[j] - e.value(i, j, proportions, *h)).powi(2))
-                        .sum::<f64>()
+                    let mut acc = 0.0;
+                    for &(h, n, target) in samples {
+                        let d = target - e.value(*i, *j, proportions, h);
+                        acc += n * d * d;
+                    }
+                    acc
                 };
                 let (x, _) = golden_section(loss, lo, hi, 1e-10);
-                entries[i * k + j] = Some(entry(x));
-            }
+                (*i, *j, entry(x))
+            };
+
+        let solved: Vec<(usize, usize, Entry)> = if k >= 4 {
+            tasks.par_iter().map(solve_one).collect()
+        } else {
+            tasks.iter().map(solve_one).collect()
+        };
+
+        let mut entries = vec![None; k * k];
+        for (i, j, e) in solved {
+            entries[i * k + j] = Some(e);
         }
         Self::entrywise(proportions.to_vec(), entries, complement.to_vec(), last)
     }

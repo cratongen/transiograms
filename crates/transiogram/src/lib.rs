@@ -10,6 +10,6 @@ pub mod table;
 
 pub use experimental::{Experimental, PairFilter, PairSpec, downhole, experimental, on_grid};
 pub use model1d::{Entry, Model1D, Structure};
-pub use model3d::TransitionModel;
+pub use model3d::{PreparedModel, TransitionModel};
 pub use quality::{FitQuality, fit_quality};
-pub use table::{Table, TableSearch, octant};
+pub use table::{OffsetLut, Table, TableSearch, octant};
