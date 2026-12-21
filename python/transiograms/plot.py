@@ -176,6 +176,8 @@ def strip_log(codes, *, depth=None, from_=None, to=None, posterior=None, categor
     plt = _pyplot()
     codes = np.asarray(codes)
     n = len(codes)
+    if n == 0:
+        raise InvalidInput("codes must not be empty")
     if from_ is not None and to is not None:
         top, bottom = np.asarray(from_, float), np.asarray(to, float)
     else:
@@ -183,7 +185,10 @@ def strip_log(codes, *, depth=None, from_=None, to=None, posterior=None, categor
         half = np.diff(z) / 2 if n > 1 else np.array([0.5])
         top = z - np.r_[half[:1], half]
         bottom = z + np.r_[half, half[-1:]]
-    k = int(max(codes.max() + 1, 0 if posterior is None else np.shape(posterior)[1]))
+    max_code = int(codes.max())
+    k = int(max(max_code + 1, 0 if posterior is None else np.shape(posterior)[1]))
+    if k <= 0:
+        raise InvalidInput("codes must contain at least one non-missing category")
     names, colors = _names_colors(categories, k)
     if ax is None:
         width = (3.0, 1.0) if posterior is not None else (1.0,)
@@ -253,8 +258,9 @@ def selection(table, *, criteria=("aic", "bic", "icl"), ax=None, **kwargs):
     for name in criteria:
         v = np.asarray(table[name], float)
         (line,) = ax.plot(k, v, marker="o", label=name.upper(), **kwargs)
-        best = int(np.nanargmin(v))
-        ax.plot(k[best], v[best], marker="*", ms=14, color=line.get_color())
+        if np.any(np.isfinite(v)):
+            best = int(np.nanargmin(v))
+            ax.plot(k[best], v[best], marker="*", ms=14, color=line.get_color())
     ax.set(xlabel="number of states", ylabel="criterion (lower is better)", xticks=k)
     ax.legend()
     return fig, ax

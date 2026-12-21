@@ -106,6 +106,9 @@ pub fn gamma_q(a: f64, x: f64) -> f64 {
 
 /// P(X > x) for a chi-square with `df` degrees of freedom.
 pub fn chi2_sf(x: f64, df: f64) -> f64 {
+    if !(df > 0.0 && df.is_finite()) || x.is_nan() {
+        return f64::NAN;
+    }
     if x <= 0.0 {
         return 1.0;
     }

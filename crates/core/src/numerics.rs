@@ -5,6 +5,9 @@ use crate::Mat;
 use crate::error::{Result, convergence, invalid};
 
 pub fn logsumexp(xs: &[f64]) -> f64 {
+    if xs.iter().any(|x| x.is_nan()) {
+        return f64::NAN;
+    }
     let m = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     if m.is_infinite() {
         return m;
@@ -13,6 +16,9 @@ pub fn logsumexp(xs: &[f64]) -> f64 {
 }
 
 pub fn log_add(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
     let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
     if hi.is_infinite() {
         return hi;
@@ -172,13 +178,30 @@ pub fn gth_stationary(a: &Mat) -> Result<Vec<f64>> {
 /// Every intermediate is non-negative, so the result is stochastic to rounding.
 pub fn expm_rate(q: &Mat, h: f64) -> Mat {
     let n = q.nrows();
+    if h.is_nan() || q.iter().any(|v| v.is_nan()) {
+        return Mat::from_element(n, n, f64::NAN);
+    }
     let mu = (0..n).map(|i| q[(i, i)].abs()).fold(0.0, f64::max);
     if mu == 0.0 || h == 0.0 {
         return Mat::identity(n, n);
     }
+    if h.is_infinite() && h.is_sign_positive() {
+        if let Ok(pi) = gth_stationary(q) {
+            return Mat::from_fn(n, n, |_, j| pi[j]);
+        }
+        // Reducible generator at h = +inf: cap at a huge finite lag that converges without hanging.
+        return expm_rate(q, 1e12 / mu);
+    }
     let r = Mat::identity(n, n) + q / mu;
     let mut s = 0u32;
     let mut lam = mu * h;
+    if !lam.is_finite() {
+        return if let Ok(pi) = gth_stationary(q) {
+            Mat::from_fn(n, n, |_, j| pi[j])
+        } else {
+            expm_rate(q, 1e12 / mu)
+        };
+    }
     while lam > 1.0 {
         lam /= 2.0;
         s += 1;
@@ -218,6 +241,9 @@ pub fn expm(a: &Mat) -> Mat {
 }
 
 fn norm1(a: &Mat) -> f64 {
+    if a.iter().any(|v| v.is_nan()) {
+        return f64::NAN;
+    }
     a.column_iter()
         .map(|c| c.iter().map(|v| v.abs()).sum::<f64>())
         .fold(0.0, f64::max)

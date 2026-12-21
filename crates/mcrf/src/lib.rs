@@ -57,6 +57,7 @@ pub(crate) fn validate(
 
 /// Builds the offset table and checks that its length fits in `u32`.
 pub(crate) fn prepare_table(model: &TransitionModel, grid: &Grid, opts: &Options) -> Result<Table> {
+    transiograms_core::error::check_unit_oc(opts.closeness_limit, "closeness_limit")?;
     let table = model.table(grid, opts.closeness_limit, opts.memory)?;
     let m = table.offsets.len();
     if m >= u32::MAX as usize {

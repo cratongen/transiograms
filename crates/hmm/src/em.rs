@@ -288,7 +288,7 @@ impl Hmm {
             let prev = history.last().copied();
             history.push(obj);
             if let Some(prev) = prev {
-                if obj < prev - 1e-9 * obj.abs() {
+                if obj < prev - 1e-9 * prev.abs().max(1.0) {
                     return convergence(format!(
                         "objective decreased at iteration {m_steps}: {prev} to {obj}"
                     ));

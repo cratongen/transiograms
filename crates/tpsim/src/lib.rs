@@ -88,11 +88,21 @@ pub(crate) fn check_inputs(
         return invalid(format!("max_data must be even, got {}", opts.max_data));
     }
     check_unit_oc(opts.closeness_limit, "closeness_limit")?;
-    check_non_negative(opts.svd_cutoff, "svd_cutoff")?;
+    check_svd_cutoff(opts.svd_cutoff)?;
     if let Some(q) = &opts.quench {
         check_quench(q)?;
     }
     Ok(k)
+}
+
+pub(crate) fn check_svd_cutoff(svd_cutoff: f64) -> Result<()> {
+    check_non_negative(svd_cutoff, "svd_cutoff")?;
+    if svd_cutoff >= 1.0 {
+        return invalid(format!(
+            "svd_cutoff = {svd_cutoff} must be strictly less than 1"
+        ));
+    }
+    Ok(())
 }
 
 /// Peak bytes of one cokriging system with `n` data: the reduced matrix, the copy the SVD

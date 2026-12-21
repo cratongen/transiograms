@@ -366,7 +366,7 @@ impl MarkovChain {
         check_non_negative(h, "h")?;
         if let Kind::Fixed { step } = self.kind {
             let n = (h / step).round();
-            if (h - n * step).abs() <= 1e-9 * step {
+            if n <= u64::MAX as f64 && (h - n * step).abs() <= 1e-9 * step {
                 return stochastic(self.transition.power(n as u64));
             }
         }

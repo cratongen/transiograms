@@ -62,14 +62,20 @@ def quasi_independence(counts, *, tol=1e-12, max_iter=10_000):
     0.0
     """
     n = np.asarray(counts, dtype=float)
+    if n.ndim != 2 or n.shape[0] != n.shape[1] or n.shape[0] == 0:
+        raise ValueError(f"counts must be a non-empty square 2-D table, got shape {n.shape}")
     rows, cols = n.sum(axis=1), n.sum(axis=0)
     e = 1.0 - np.eye(len(n))
+    scale = max(rows.sum(), 1.0)
     for _ in range(max_iter):
         r = e.sum(axis=1)
         e *= np.divide(rows, r, out=np.zeros_like(rows), where=r > 0)[:, None]
         c = e.sum(axis=0)
         e *= np.divide(cols, c, out=np.zeros_like(cols), where=c > 0)[None, :]
-        if np.max(np.abs(e.sum(axis=1) - rows)) <= tol * max(rows.sum(), 1.0):
+        if (
+            np.max(np.abs(e.sum(axis=1) - rows)) <= tol * scale
+            and np.max(np.abs(e.sum(axis=0) - cols)) <= tol * scale
+        ):
             break
     return e
 

@@ -119,8 +119,13 @@ impl Hsmm {
             let posts = self.e_step(data, clamps)?;
             let objective =
                 posts.iter().map(|p| p.log_likelihood).sum::<f64>() + self.log_prior(opts, &v);
+            if !objective.is_finite() {
+                return convergence(format!(
+                    "EM objective is {objective} at iteration {n_iter}; the model went non-finite"
+                ));
+            }
             if let Some(&prev) = history.last() {
-                if objective < prev - 1e-9 * prev.abs() {
+                if objective < prev - 1e-9 * prev.abs().max(1.0) {
                     return convergence(format!(
                         "EM objective decreased at iteration {n_iter}: {prev} -> {objective}"
                     ));

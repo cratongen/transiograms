@@ -1,7 +1,6 @@
 use std::borrow::Borrow;
 
 use rayon::prelude::*;
-use transiograms_core::error::check_non_negative;
 use transiograms_core::numerics::argmax;
 use transiograms_core::{Code, Grid, MISSING, Mat, Prediction, Result, Snapped, invalid, memory};
 use transiograms_transiogram::TransitionModel;
@@ -121,7 +120,7 @@ pub fn cokrige(
     svd_cutoff: f64,
 ) -> Result<Vec<f64>> {
     let k = model.k();
-    check_non_negative(svd_cutoff, "svd_cutoff")?;
+    crate::check_svd_cutoff(svd_cutoff)?;
     if let Some((i, (_, c))) = data.iter().enumerate().find(|(_, d)| d.1 as usize >= k) {
         return invalid(format!(
             "datum {i} has code {c}, not one of the model's {k} categories"

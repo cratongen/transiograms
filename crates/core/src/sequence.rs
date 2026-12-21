@@ -243,19 +243,51 @@ impl SequenceSet {
         if !(step > 0.0 && step.is_finite()) {
             return invalid(format!("step must be positive and finite, got {step}"));
         }
-        Ok(self
-            .runs(direction, gap)
+        let runs = self.runs(direction, gap);
+        let mut counts = Vec::with_capacity(runs.len());
+        let mut total_samples = 0u64;
+        for run in &runs {
+            let start = run.start[0];
+            let end = *run.end.last().unwrap();
+            let span = end - start;
+            let n = if span <= 0.5 * step {
+                0u64
+            } else {
+                let raw = (span / step - 0.5).ceil();
+                if !raw.is_finite() || raw < 0.0 || raw > u64::MAX as f64 {
+                    return invalid("regular sampling produces too many samples");
+                }
+                let mut n = raw as u64;
+                // Adjust by +-1 for floating-point rounding at the upper boundary.
+                while n > 0 && start + (n as f64 - 0.5) * step >= end {
+                    n -= 1;
+                }
+                if start + (n as f64 + 0.5) * step < end
+                    && start + ((n + 1) as f64 + 0.5) * step > start + (n as f64 + 0.5) * step
+                {
+                    n += 1;
+                }
+                n
+            };
+            total_samples = total_samples.checked_add(n).ok_or_else(|| {
+                crate::Error::InvalidInput("regular sampling exceeds memory budget".into())
+            })?;
+            counts.push(n as usize);
+        }
+        crate::memory::check_opt(
+            crate::memory::product(&[total_samples, std::mem::size_of::<Code>() as u64]),
+            None,
+            "regular sequence sampling",
+        )?;
+        Ok(runs
             .into_iter()
-            .map(|run| {
+            .zip(counts)
+            .map(|(run, n)| {
                 let start = run.start[0];
-                let end = *run.end.last().unwrap();
-                let mut codes = Vec::new();
+                let mut codes = Vec::with_capacity(n);
                 let mut j = 0;
-                loop {
-                    let x = start + (codes.len() as f64 + 0.5) * step;
-                    if x >= end {
-                        break;
-                    }
+                for idx in 0..n {
+                    let x = start + (idx as f64 + 0.5) * step;
                     while j + 1 < run.codes.len() && run.start[j + 1] <= x {
                         j += 1;
                     }

@@ -451,7 +451,7 @@ impl RateMatrix {
             if i == j {
                 -1.0 / mean_lengths[i]
             } else {
-                e[(i, j)] / proportions[i]
+                e[(i, j)] / phi[i] / mean_lengths[i]
             }
         });
         for i in 0..k {
@@ -477,14 +477,24 @@ impl RateMatrix {
         &self.q
     }
 
-    /// `-1 / q_jj`.
+    /// `-1 / q_jj` (`+inf` for a single absorbing category with `q_00 = 0`).
     pub fn mean_lengths(&self) -> Vec<f64> {
-        (0..self.k()).map(|j| -1.0 / self.q[(j, j)]).collect()
+        (0..self.k())
+            .map(|j| {
+                let d = self.q[(j, j)];
+                if d == 0.0 { f64::INFINITY } else { -1.0 / d }
+            })
+            .collect()
     }
 
-    /// `q_jk / -q_jj` with a zero diagonal.
+    /// `q_jk / -q_jj` with a zero diagonal (for `k == 1`, returns `[[1.0]]`).
     pub fn embedded(&self) -> TransitionMatrix {
         let k = self.k();
+        if k == 1 {
+            return TransitionMatrix {
+                p: Mat::from_element(1, 1, 1.0),
+            };
+        }
         let p = Mat::from_fn(k, k, |i, j| {
             if i == j {
                 0.0
@@ -511,6 +521,10 @@ impl RateMatrix {
     /// Time reversal `D^-1 Q^T D`, `D = diag(p)`.
     pub fn reversed(&self, p: &[f64]) -> RateMatrix {
         let k = self.k();
+        assert!(
+            p.len() == k && p.iter().all(|&v| v > 0.0 && v.is_finite()),
+            "reversed(p) needs {k} positive finite stationary probabilities"
+        );
         let mut r = Mat::from_fn(k, k, |i, j| {
             if i == j {
                 self.q[(i, i)]
@@ -528,6 +542,9 @@ impl RateMatrix {
     /// `max |p_i q_ij - p_j q_ji| <= tol * max |q|`.
     pub fn is_reversible(&self, p: &[f64], tol: f64) -> bool {
         let k = self.k();
+        if p.len() != k || !tol.is_finite() || tol < 0.0 || p.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
         let scale = self.q.amax();
         (0..k).all(|i| {
             (0..k).all(|j| (p[i] * self.q[(i, j)] - p[j] * self.q[(j, i)]).abs() <= tol * scale)

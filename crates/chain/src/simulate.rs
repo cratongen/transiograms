@@ -302,13 +302,23 @@ impl Bridge {
         let k = r.nrows();
         let length = self.to - self.from;
         let mt = mu * length;
+        if mt == 0.0 {
+            if length > 0.0 {
+                beds.push((self.from, self.to, self.a));
+            }
+            return;
+        }
         let u = st.uniform();
         let mut v = vec![0.0; k];
         v[self.a] = 1.0;
         let (mut cum, mut n) = (0.0, 0usize);
         let guard = (mt + 20.0 * mt.sqrt() + 100.0) as usize;
         loop {
-            let lw = -mt + n as f64 * mt.ln() - ln_gamma(n as f64 + 1.0);
+            let lw = if n == 0 {
+                -mt
+            } else {
+                -mt + n as f64 * mt.ln() - ln_gamma(n as f64 + 1.0)
+            };
             cum += lw.exp() * v[self.b] / self.tab;
             if cum > u || n >= guard {
                 break;

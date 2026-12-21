@@ -122,7 +122,14 @@ impl Stream {
 
     /// Allocation-free categorical draw over a cloneable iterator of weights.
     pub fn categorical_iter(&mut self, weights: impl Iterator<Item = f64> + Clone) -> usize {
-        let total: f64 = weights.clone().sum();
+        let mut total = 0.0;
+        for w in weights.clone() {
+            assert!(
+                w.is_finite() && w >= 0.0,
+                "categorical weights must be finite and non-negative, got {w}"
+            );
+            total += w;
+        }
         assert!(
             total.is_finite() && total > 0.0,
             "categorical weights must have a finite positive sum"

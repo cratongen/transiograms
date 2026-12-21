@@ -52,11 +52,14 @@ fn matches_mean(h: &impl Fn(usize) -> f64, m: usize, theta: f64, mbar: f64) -> b
 /// log-likelihood is concave and maximised where the truncated mean equals `mbar`; the mean is
 /// increasing in `theta`, so bisection finds the root, or `hi` when `mbar` is out of reach.
 fn solve_mean(h: &impl Fn(usize) -> f64, m: usize, mbar: f64, hi: f64) -> f64 {
+    if mbar <= 1.0 {
+        return -1e6;
+    }
     if tilted_mean(h, m, hi) <= mbar {
         return hi;
     }
     let mut lo = hi.min(0.0) - 1.0;
-    while tilted_mean(h, m, lo) > mbar {
+    while tilted_mean(h, m, lo) > mbar && lo > -1e6 {
         lo = hi - 2.0 * (hi - lo);
     }
     let mut hi = hi;
@@ -247,7 +250,11 @@ impl Duration {
             Duration::Geometric { p } => ((-p).ln_1p() * m as f64).exp(),
             Duration::Empirical { pmf } => {
                 let total: f64 = pmf.iter().sum();
-                pmf.iter().skip(m).sum::<f64>() / total
+                if total <= 0.0 {
+                    0.0
+                } else {
+                    pmf.iter().skip(m).sum::<f64>() / total
+                }
             }
             _ => {
                 let below: f64 = (1..=m).map(|u| self.raw_log_pmf(u).exp()).sum();

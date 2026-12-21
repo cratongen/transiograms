@@ -186,7 +186,9 @@ impl Gaussian {
                 if (s[(i, j)] - s[(j, i)]).abs() > 1e-12 * scale {
                     return invalid("covariance must be symmetric");
                 }
-                if self.covariance_type != CovarianceType::Full && s[(i, j)] != 0.0 {
+                if self.covariance_type != CovarianceType::Full
+                    && (s[(i, j)] != 0.0 || s[(j, i)] != 0.0)
+                {
                     return invalid("diag and spherical covariances must have zero off-diagonals");
                 }
             }
