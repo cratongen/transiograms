@@ -1,6 +1,7 @@
 //! Seed derivation shared bit for bit with boitata, and xoshiro256++ streams keyed by index.
 
 /// SplitMix64 finaliser; identical to boitata's `splitmix`.
+#[inline]
 pub fn splitmix(z: u64) -> u64 {
     let z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -9,6 +10,7 @@ pub fn splitmix(z: u64) -> u64 {
 }
 
 /// Seed of realization (or stream) `k` under `seed`; identical to boitata's `realization_seed`.
+#[inline]
 pub fn realization_seed(seed: u64, k: u64) -> u64 {
     splitmix(splitmix(seed) ^ k)
 }
@@ -44,6 +46,7 @@ impl Stream {
         Self { s }
     }
 
+    #[inline]
     pub fn next_u64(&mut self) -> u64 {
         let s = &mut self.s;
         let result = s[0].wrapping_add(s[3]).rotate_left(23).wrapping_add(s[0]);
@@ -58,16 +61,19 @@ impl Stream {
     }
 
     /// [0, 1) with 53 random bits.
+    #[inline]
     pub fn uniform(&mut self) -> f64 {
         (self.next_u64() >> 11) as f64 * TWO_POW_M53
     }
 
     /// (0, 1).
+    #[inline]
     pub fn uniform_open(&mut self) -> f64 {
         ((self.next_u64() >> 11) as f64 + 0.5) * TWO_POW_M53
     }
 
     /// Uniform on 0..n by Lemire's method with rejection; n >= 1.
+    #[inline]
     pub fn below(&mut self, n: u64) -> u64 {
         assert!(n >= 1, "below(n) needs n >= 1");
         let mut m = self.next_u64() as u128 * n as u128;
@@ -81,12 +87,14 @@ impl Stream {
     }
 
     /// Standard normal, Box-Muller cosine branch.
+    #[inline]
     pub fn normal(&mut self) -> f64 {
         let u1 = self.uniform_open();
         let u2 = self.uniform();
         (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
     }
 
+    #[inline]
     pub fn exponential(&mut self) -> f64 {
         -self.uniform_open().ln()
     }
@@ -116,11 +124,13 @@ impl Stream {
     }
 
     /// Inverse CDF over unnormalised non-negative weights, linear scan from index 0.
+    #[inline]
     pub fn categorical(&mut self, weights: &[f64]) -> usize {
         self.categorical_iter(weights.iter().copied())
     }
 
     /// Allocation-free categorical draw over a cloneable iterator of weights.
+    #[inline]
     pub fn categorical_iter(&mut self, weights: impl Iterator<Item = f64> + Clone) -> usize {
         let mut total = 0.0;
         for w in weights.clone() {
@@ -151,6 +161,7 @@ impl Stream {
     }
 
     /// Categorical draw from row `i` of a matrix without allocating.
+    #[inline]
     pub fn categorical_row(&mut self, m: &crate::Mat, i: usize) -> usize {
         self.categorical_iter(m.row(i).iter().copied())
     }
@@ -160,6 +171,88 @@ impl Stream {
         for i in (1..items.len()).rev() {
             let j = self.below(i as u64 + 1) as usize;
             items.swap(i, j);
+        }
+    }
+}
+
+/// Precomputed row-major cumulative distribution table for fast repeated categorical draws from
+/// matrix rows, producing bit-for-bit identical draws to [`Stream::categorical_row`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowCdf {
+    nrows: usize,
+    ncols: usize,
+    cdf: Vec<f64>,
+    totals: Vec<f64>,
+    last_pos: Vec<Option<usize>>,
+}
+
+impl RowCdf {
+    /// Precomputes left-to-right row cumulative sums, row totals, and last positive index per row.
+    pub fn from_matrix(m: &crate::Mat) -> Self {
+        let (nrows, ncols) = m.shape();
+        let mut cdf = vec![0.0f64; nrows * ncols];
+        let mut totals = vec![0.0f64; nrows];
+        let mut last_pos = vec![None; nrows];
+        for r in 0..nrows {
+            let mut total = 0.0f64;
+            let mut cumulative = 0.0f64;
+            let mut last = None;
+            let row_cdf = &mut cdf[r * ncols..(r + 1) * ncols];
+            for j in 0..ncols {
+                let w = m[(r, j)];
+                assert!(
+                    w.is_finite() && w >= 0.0,
+                    "RowCdf weights must be finite and non-negative, got {w}"
+                );
+                total += w;
+                if w > 0.0 {
+                    cumulative += w;
+                    last = Some(j);
+                }
+                row_cdf[j] = cumulative;
+            }
+            assert!(total.is_finite(), "RowCdf row {r} has non-finite sum");
+            totals[r] = total;
+            last_pos[r] = last;
+        }
+        Self {
+            nrows,
+            ncols,
+            cdf,
+            totals,
+            last_pos,
+        }
+    }
+
+    #[inline]
+    pub fn nrows(&self) -> usize {
+        self.nrows
+    }
+
+    #[inline]
+    pub fn ncols(&self) -> usize {
+        self.ncols
+    }
+
+    /// Draws a category index from `row` using `stream`. Returns `None` if `row` has zero total
+    /// mass (without advancing `stream`). Otherwise produces the exact same index as
+    /// `stream.categorical_row(m, row)`.
+    #[inline]
+    pub fn draw(&self, row: usize, stream: &mut Stream) -> Option<usize> {
+        let last = self.last_pos[row]?;
+        let total = self.totals[row];
+        let target = stream.uniform() * total;
+        let row_cdf = &self.cdf[row * self.ncols..(row + 1) * self.ncols];
+        if self.ncols <= 16 {
+            for (i, &c) in row_cdf.iter().enumerate() {
+                if c > target {
+                    return Some(i);
+                }
+            }
+            Some(last)
+        } else {
+            let idx = row_cdf.partition_point(|&c| c <= target);
+            Some(if idx < self.ncols { idx } else { last })
         }
     }
 }
@@ -299,5 +392,69 @@ mod tests {
         assert_ne!(v, (0..50).collect::<Vec<_>>());
         v.sort();
         assert_eq!(v, (0..50).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn row_cdf_matches_categorical_row_bit_for_bit() {
+        // Small matrix with leading/middle/trailing zeros, unnormalized rows, tiny tail weight,
+        // and an all-zero row.
+        let m = crate::Mat::from_row_slice(
+            6,
+            5,
+            &[
+                0.0, 2.0, 0.0, 1.0, 1.0, // leading & interior zeros, unnormalized
+                0.3, 0.7, 0.0, 0.0, 0.0, // trailing zeros
+                0.0, 0.0, 0.0, 0.0, 1e-12, // single tiny positive weight at end
+                1.0, 1e-20, 0.0, 1e-25, 0.0, // weights below ULP of cumulative sum
+                0.1, 0.2, 0.3, 0.25, 0.15, // dense normalized
+                0.0, 0.0, 0.0, 0.0, 0.0, // all-zero row -> None
+            ],
+        );
+        let cdf = RowCdf::from_matrix(&m);
+        for row in 0..5 {
+            let mut s1 = Stream::new(12345, &[row as u64]);
+            let mut s2 = Stream::new(12345, &[row as u64]);
+            for step in 0..5_000 {
+                let expected = s1.categorical_row(&m, row);
+                let got = cdf.draw(row, &mut s2).expect("positive row");
+                assert_eq!(got, expected, "row {row} step {step}");
+            }
+            assert_eq!(s1, s2);
+        }
+        let mut s_empty = Stream::new(99, &[]);
+        let before = s_empty.clone();
+        assert_eq!(cdf.draw(5, &mut s_empty), None);
+        assert_eq!(s_empty, before);
+
+        // Large matrix (ncols > 16) exercising binary search (`partition_point`).
+        let mut big = crate::Mat::zeros(3, 25);
+        for j in 0..25 {
+            big[(0, j)] = if j % 3 == 0 {
+                0.0
+            } else {
+                (j + 1) as f64 * 0.17
+            };
+            big[(1, j)] = if j == 12 || j == 24 { 3.5 } else { 0.0 };
+            big[(2, j)] = if j == 0 {
+                1.0
+            } else if j == 23 {
+                1e-20
+            } else {
+                0.0
+            };
+        }
+        let big_cdf = RowCdf::from_matrix(&big);
+        for row in 0..3 {
+            let mut s1 = Stream::new(777, &[row as u64]);
+            let mut s2 = Stream::new(777, &[row as u64]);
+            for step in 0..5_000 {
+                assert_eq!(
+                    big_cdf.draw(row, &mut s2).unwrap(),
+                    s1.categorical_row(&big, row),
+                    "big row {row} step {step}"
+                );
+            }
+            assert_eq!(s1, s2);
+        }
     }
 }

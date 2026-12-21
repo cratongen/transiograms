@@ -9,7 +9,7 @@ use crate::codes::Code;
 use crate::error::{Result, invalid};
 use crate::grid::Grid;
 use crate::matrix::{RateMatrix, TransitionMatrix};
-use crate::rng::{Stream, tag};
+use crate::rng::{RowCdf, Stream, tag};
 use crate::sequence::Direction;
 
 fn first_state(start: Option<Code>, law: &[f64], stream: &mut Stream) -> Result<usize> {
@@ -23,6 +23,26 @@ fn first_state(start: Option<Code>, law: &[f64], stream: &mut Stream) -> Result<
     }
 }
 
+fn markov_codes_with(
+    cdf: &RowCdf,
+    law: &[f64],
+    start: Option<Code>,
+    n: usize,
+    stream: &mut Stream,
+) -> Result<Vec<Code>> {
+    let mut state = first_state(start, law, stream)?;
+    let mut out = Vec::with_capacity(n);
+    for t in 0..n {
+        if t > 0 {
+            state = cdf
+                .draw(state, stream)
+                .expect("transition matrix row must have positive sum");
+        }
+        out.push(state as Code);
+    }
+    Ok(out)
+}
+
 /// `n` steps of the chain `p`, from `start` or from its stationary law.
 pub fn markov_codes(
     p: &TransitionMatrix,
@@ -34,27 +54,60 @@ pub fn markov_codes(
         Some(_) => vec![1.0; p.k()],
         None => p.stationary()?,
     };
-    let m = p.matrix();
-    let mut state = first_state(start, &law, stream)?;
-    let mut out = Vec::with_capacity(n);
-    for t in 0..n {
-        if t > 0 {
-            let row: Vec<f64> = m.row(state).iter().copied().collect();
-            state = stream.categorical(&row);
-        }
-        out.push(state as Code);
-    }
-    Ok(out)
+    let cdf = RowCdf::from_matrix(p.matrix());
+    markov_codes_with(&cdf, &law, start, n, stream)
 }
 
 /// One stationary sequence per entry of `lengths`.
 pub fn markov_holes(p: &TransitionMatrix, lengths: &[usize], seed: u64) -> Result<Vec<Vec<Code>>> {
-    p.stationary()?;
+    let law = p.stationary()?;
+    let cdf = RowCdf::from_matrix(p.matrix());
     lengths
         .par_iter()
         .enumerate()
-        .map(|(i, &n)| markov_codes(p, None, n, &mut Stream::new(seed, &[tag::SAMPLE, i as u64])))
+        .map(|(i, &n)| {
+            markov_codes_with(
+                &cdf,
+                &law,
+                None,
+                n,
+                &mut Stream::new(seed, &[tag::SAMPLE, i as u64]),
+            )
+        })
         .collect()
+}
+
+fn rate_beds_with(
+    k: usize,
+    mean_lengths: &[f64],
+    embedded_cdf: &RowCdf,
+    law: &[f64],
+    length: f64,
+    start: Option<Code>,
+    stream: &mut Stream,
+) -> Result<Vec<(f64, f64, Code)>> {
+    if !(length > 0.0 && length.is_finite()) {
+        return invalid(format!("length must be positive and finite, got {length}"));
+    }
+    let mut state = first_state(start, law, stream)?;
+    let mut position = 0.0;
+    let mut out = Vec::new();
+    loop {
+        let thickness = if k == 1 {
+            f64::INFINITY
+        } else {
+            mean_lengths[state] * stream.exponential()
+        };
+        let end = (position + thickness).min(length);
+        out.push((position, end, state as Code));
+        if end >= length {
+            return Ok(out);
+        }
+        position = end;
+        state = embedded_cdf
+            .draw(state, stream)
+            .expect("embedded transition matrix row must have positive sum");
+    }
 }
 
 /// Beds of a continuous-lag chain on positions `[0, length)`: `(start, end, code)` per bed,
@@ -74,24 +127,8 @@ pub fn rate_beds(
     };
     let embedded = q.embedded();
     let lengths = q.mean_lengths();
-    let mut state = first_state(start, &law, stream)?;
-    let mut position = 0.0;
-    let mut out = Vec::new();
-    loop {
-        let thickness = if q.k() == 1 {
-            f64::INFINITY
-        } else {
-            lengths[state] * stream.exponential()
-        };
-        let end = (position + thickness).min(length);
-        out.push((position, end, state as Code));
-        if end >= length {
-            return Ok(out);
-        }
-        position = end;
-        let row: Vec<f64> = embedded.matrix().row(state).iter().copied().collect();
-        state = stream.categorical(&row);
-    }
+    let embedded_cdf = RowCdf::from_matrix(embedded.matrix());
+    rate_beds_with(q.k(), &lengths, &embedded_cdf, &law, length, start, stream)
 }
 
 /// Top-down intervals, as a user would pass them.
@@ -112,29 +149,62 @@ pub fn rate_holes(
     direction: Direction,
     seed: u64,
 ) -> Result<Intervals> {
+    if lengths.is_empty() {
+        return Ok(Intervals {
+            holes: vec![],
+            from: vec![],
+            to: vec![],
+            codes: vec![],
+        });
+    }
+    for &l in lengths {
+        if !(l > 0.0 && l.is_finite()) {
+            return invalid(format!("length must be positive and finite, got {l}"));
+        }
+    }
+    let k = q.k();
+    let law = q.stationary()?;
+    let embedded = q.embedded();
+    let mean_lengths = q.mean_lengths();
+    let embedded_cdf = RowCdf::from_matrix(embedded.matrix());
     let holes: Vec<Vec<(f64, f64, Code)>> = lengths
         .par_iter()
         .enumerate()
-        .map(|(i, &l)| rate_beds(q, l, None, &mut Stream::new(seed, &[tag::SAMPLE, i as u64])))
+        .map(|(i, &l)| {
+            rate_beds_with(
+                k,
+                &mean_lengths,
+                &embedded_cdf,
+                &law,
+                l,
+                None,
+                &mut Stream::new(seed, &[tag::SAMPLE, i as u64]),
+            )
+        })
         .collect::<Result<_>>()?;
+    let total_rows: usize = holes.iter().map(|b| b.len()).sum();
     let mut out = Intervals {
-        holes: vec![],
-        from: vec![],
-        to: vec![],
-        codes: vec![],
+        holes: Vec::with_capacity(total_rows),
+        from: Vec::with_capacity(total_rows),
+        to: Vec::with_capacity(total_rows),
+        codes: Vec::with_capacity(total_rows),
     };
     for (i, beds) in holes.into_iter().enumerate() {
         let length = lengths[i];
+        let hole_id = i.to_string();
         let mut rows: Vec<(f64, f64, Code)> = match direction {
             Direction::Down => beds,
             Direction::Up => beds
                 .into_iter()
+                .rev()
                 .map(|(a, b, c)| (length - b, length - a, c))
                 .collect(),
         };
-        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if !rows.windows(2).all(|w| w[0].0.total_cmp(&w[1].0).is_le()) {
+            rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
         for (from, to, code) in rows {
-            out.holes.push(i.to_string());
+            out.holes.push(hole_id.clone());
             out.from.push(from);
             out.to.push(to);
             out.codes.push(code);
@@ -214,7 +284,7 @@ pub fn hmm_sample(
             _ => {}
         }
     }
-    let m = transition.matrix();
+    let trans_cdf = RowCdf::from_matrix(transition.matrix());
     let pieces: Vec<(Vec<Code>, Vec<f64>)> = lengths
         .par_iter()
         .enumerate()
@@ -227,8 +297,9 @@ pub fn hmm_sample(
                 s = if t == 0 {
                     stream.categorical(start)
                 } else {
-                    let row: Vec<f64> = m.row(s).iter().copied().collect();
-                    stream.categorical(&row)
+                    trans_cdf
+                        .draw(s, &mut stream)
+                        .expect("transition matrix row must have positive sum")
                 };
                 states.push(s as Code);
                 emitters[s].draw(&mut stream, &mut obs);

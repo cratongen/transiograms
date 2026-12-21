@@ -2,6 +2,8 @@
 
 use std::f64::consts::PI;
 
+const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
+
 const LANCZOS: [f64; 9] = [
     0.999_999_999_999_809_9,
     676.520_368_121_885_1,
@@ -15,6 +17,7 @@ const LANCZOS: [f64; 9] = [
 ];
 
 /// ln |Gamma(x)|: Lanczos (g = 7, n = 9), reflection below 0.5.
+#[inline]
 pub fn ln_gamma(x: f64) -> f64 {
     if x < 0.5 {
         return (PI / (PI * x).sin().abs()).ln() - ln_gamma(1.0 - x);
@@ -25,10 +28,11 @@ pub fn ln_gamma(x: f64) -> f64 {
     for (i, &c) in LANCZOS.iter().enumerate().skip(1) {
         a += c / (x + i as f64);
     }
-    0.5 * (2.0 * PI).ln() + (x + 0.5) * t.ln() - t + a.ln()
+    HALF_LN_2PI + (x + 0.5) * t.ln() - t + a.ln()
 }
 
 /// Recurrence up to x >= 10, then the asymptotic series to x^-12.
+#[inline]
 pub fn digamma(x: f64) -> f64 {
     if x <= 0.0 && x == x.floor() {
         return f64::NAN;

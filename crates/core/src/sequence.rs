@@ -94,7 +94,12 @@ impl SequenceSet {
                     ));
                 }
             }
-            rows.sort_by(|&a, &b| from[a].total_cmp(&from[b]));
+            if !rows
+                .windows(2)
+                .all(|w| from[w[0]].total_cmp(&from[w[1]]).is_le())
+            {
+                rows.sort_by(|&a, &b| from[a].total_cmp(&from[b]));
+            }
             for w in rows.windows(2) {
                 if to[w[0]] > from[w[1]] + 1e-9 {
                     return invalid(format!(
@@ -158,48 +163,29 @@ impl SequenceSet {
     pub fn runs(&self, direction: Direction, gap: f64) -> Vec<Run> {
         let mut out = Vec::new();
         for (h, hole) in self.holes.iter().enumerate() {
-            let mut pieces: Vec<Vec<usize>> = Vec::new();
-            let mut current: Vec<usize> = Vec::new();
-            for i in 0..hole.codes.len() {
-                if hole.codes[i] == MISSING {
-                    if !current.is_empty() {
-                        pieces.push(std::mem::take(&mut current));
-                    }
-                    continue;
-                }
-                if let Some(&last) = current.last()
-                    && hole.from[i] - hole.to[last] > gap
-                {
-                    pieces.push(std::mem::take(&mut current));
-                }
-                current.push(i);
-            }
-            if !current.is_empty() {
-                pieces.push(current);
-            }
-            if direction == Direction::Up {
-                pieces.reverse();
-                pieces.iter_mut().for_each(|p| p.reverse());
-            }
-            for piece in pieces {
-                let (start, end) = match direction {
+            for_each_hole_run_range(hole, direction, gap, |range| {
+                let (start, end, codes, rows) = match direction {
                     Direction::Down => (
-                        piece.iter().map(|&i| hole.from[i]).collect(),
-                        piece.iter().map(|&i| hole.to[i]).collect(),
+                        hole.from[range.clone()].to_vec(),
+                        hole.to[range.clone()].to_vec(),
+                        hole.codes[range.clone()].to_vec(),
+                        hole.rows[range].to_vec(),
                     ),
                     Direction::Up => (
-                        piece.iter().map(|&i| -hole.to[i]).collect(),
-                        piece.iter().map(|&i| -hole.from[i]).collect(),
+                        hole.to[range.clone()].iter().rev().map(|&v| -v).collect(),
+                        hole.from[range.clone()].iter().rev().map(|&v| -v).collect(),
+                        hole.codes[range.clone()].iter().rev().copied().collect(),
+                        hole.rows[range].iter().rev().copied().collect(),
                     ),
                 };
                 out.push(Run {
                     hole: h,
                     start,
                     end,
-                    codes: piece.iter().map(|&i| hole.codes[i]).collect(),
-                    rows: piece.iter().map(|&i| hole.rows[i]).collect(),
+                    codes,
+                    rows,
                 });
-            }
+            });
         }
         out
     }
@@ -207,22 +193,44 @@ impl SequenceSet {
     /// Per run; when `merge` is false, adjacent same-code intervals stay separate beds.
     /// The first bed of a run has `open_start`, the last `open_end`.
     pub fn beds(&self, direction: Direction, gap: f64, merge: bool) -> Vec<Vec<Bed>> {
-        self.runs(direction, gap)
-            .into_iter()
-            .map(|run| {
+        let mut out = Vec::new();
+        for hole in &self.holes {
+            for_each_hole_run_range(hole, direction, gap, |range| {
                 let mut beds: Vec<Bed> = Vec::new();
-                for i in 0..run.codes.len() {
-                    let thickness = run.end[i] - run.start[i];
-                    match beds.last_mut() {
-                        Some(bed) if merge && bed.code == run.codes[i] => {
-                            bed.thickness += thickness
+                match direction {
+                    Direction::Down => {
+                        for i in range {
+                            let code = hole.codes[i];
+                            let thickness = hole.to[i] - hole.from[i];
+                            match beds.last_mut() {
+                                Some(bed) if merge && bed.code == code => {
+                                    bed.thickness += thickness
+                                }
+                                _ => beds.push(Bed {
+                                    code,
+                                    thickness,
+                                    open_start: false,
+                                    open_end: false,
+                                }),
+                            }
                         }
-                        _ => beds.push(Bed {
-                            code: run.codes[i],
-                            thickness,
-                            open_start: false,
-                            open_end: false,
-                        }),
+                    }
+                    Direction::Up => {
+                        for i in range.rev() {
+                            let code = hole.codes[i];
+                            let thickness = (-hole.from[i]) - (-hole.to[i]);
+                            match beds.last_mut() {
+                                Some(bed) if merge && bed.code == code => {
+                                    bed.thickness += thickness
+                                }
+                                _ => beds.push(Bed {
+                                    code,
+                                    thickness,
+                                    open_start: false,
+                                    open_end: false,
+                                }),
+                            }
+                        }
                     }
                 }
                 if let Some(first) = beds.first_mut() {
@@ -231,9 +239,10 @@ impl SequenceSet {
                 if let Some(last) = beds.last_mut() {
                     last.open_end = true;
                 }
-                beds
-            })
-            .collect()
+                out.push(beds);
+            });
+        }
+        out
     }
 
     /// Point-sampled codes per run (one Vec per run, possibly empty) at positions
@@ -243,59 +252,141 @@ impl SequenceSet {
         if !(step > 0.0 && step.is_finite()) {
             return invalid(format!("step must be positive and finite, got {step}"));
         }
-        let runs = self.runs(direction, gap);
-        let mut counts = Vec::with_capacity(runs.len());
+        let mut plan: Vec<(usize, std::ops::Range<usize>, usize)> = Vec::new();
         let mut total_samples = 0u64;
-        for run in &runs {
-            let start = run.start[0];
-            let end = *run.end.last().unwrap();
-            let span = end - start;
-            let n = if span <= 0.5 * step {
-                0u64
-            } else {
-                let raw = (span / step - 0.5).ceil();
-                if !raw.is_finite() || raw < 0.0 || raw > u64::MAX as f64 {
-                    return invalid("regular sampling produces too many samples");
+        let mut err: Option<crate::Error> = None;
+        for (h, hole) in self.holes.iter().enumerate() {
+            for_each_hole_run_range(hole, direction, gap, |range| {
+                if err.is_some() {
+                    return;
                 }
-                let mut n = raw as u64;
-                // Adjust by +-1 for floating-point rounding at the upper boundary.
-                while n > 0 && start + (n as f64 - 0.5) * step >= end {
-                    n -= 1;
+                let (start, end) = match direction {
+                    Direction::Down => (hole.from[range.start], hole.to[range.end - 1]),
+                    Direction::Up => (-hole.to[range.end - 1], -hole.from[range.start]),
+                };
+                let span = end - start;
+                let n = if span <= 0.5 * step {
+                    0u64
+                } else {
+                    let raw = (span / step - 0.5).ceil();
+                    if !raw.is_finite() || raw < 0.0 || raw > u64::MAX as f64 {
+                        err = Some(crate::Error::InvalidInput(
+                            "regular sampling produces too many samples".into(),
+                        ));
+                        return;
+                    }
+                    let mut n = raw as u64;
+                    // Adjust by +-1 for floating-point rounding at the upper boundary.
+                    while n > 0 && start + (n as f64 - 0.5) * step >= end {
+                        n -= 1;
+                    }
+                    if start + (n as f64 + 0.5) * step < end
+                        && start + ((n + 1) as f64 + 0.5) * step > start + (n as f64 + 0.5) * step
+                    {
+                        n += 1;
+                    }
+                    n
+                };
+                match total_samples.checked_add(n) {
+                    Some(next) => total_samples = next,
+                    None => {
+                        err = Some(crate::Error::InvalidInput(
+                            "regular sampling exceeds memory budget".into(),
+                        ));
+                        return;
+                    }
                 }
-                if start + (n as f64 + 0.5) * step < end
-                    && start + ((n + 1) as f64 + 0.5) * step > start + (n as f64 + 0.5) * step
-                {
-                    n += 1;
-                }
-                n
-            };
-            total_samples = total_samples.checked_add(n).ok_or_else(|| {
-                crate::Error::InvalidInput("regular sampling exceeds memory budget".into())
-            })?;
-            counts.push(n as usize);
+                plan.push((h, range, n as usize));
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
         }
         crate::memory::check_opt(
             crate::memory::product(&[total_samples, std::mem::size_of::<Code>() as u64]),
             None,
             "regular sequence sampling",
         )?;
-        Ok(runs
-            .into_iter()
-            .zip(counts)
-            .map(|(run, n)| {
-                let start = run.start[0];
-                let mut codes = Vec::with_capacity(n);
-                let mut j = 0;
-                for idx in 0..n {
-                    let x = start + (idx as f64 + 0.5) * step;
-                    while j + 1 < run.codes.len() && run.start[j + 1] <= x {
-                        j += 1;
+        let mut out = Vec::with_capacity(plan.len());
+        for (h, range, n) in plan {
+            let hole = &self.holes[h];
+            let mut codes = Vec::with_capacity(n);
+            match direction {
+                Direction::Down => {
+                    let start = hole.from[range.start];
+                    let mut j = range.start;
+                    for idx in 0..n {
+                        let x = start + (idx as f64 + 0.5) * step;
+                        while j + 1 < range.end && hole.from[j + 1] <= x {
+                            j += 1;
+                        }
+                        codes.push(hole.codes[j]);
                     }
-                    codes.push(run.codes[j]);
                 }
-                codes
-            })
-            .collect())
+                Direction::Up => {
+                    let start = -hole.to[range.end - 1];
+                    let mut j = range.end - 1;
+                    for idx in 0..n {
+                        let x = start + (idx as f64 + 0.5) * step;
+                        while j > range.start && -hole.to[j - 1] <= x {
+                            j -= 1;
+                        }
+                        codes.push(hole.codes[j]);
+                    }
+                }
+            }
+            out.push(codes);
+        }
+        Ok(out)
+    }
+}
+
+fn for_each_hole_run_range(
+    hole: &Hole,
+    direction: Direction,
+    gap: f64,
+    mut f: impl FnMut(std::ops::Range<usize>),
+) {
+    let n = hole.codes.len();
+    match direction {
+        Direction::Down => {
+            let mut i = 0;
+            while i < n {
+                if hole.codes[i] == MISSING {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                i += 1;
+                while i < n
+                    && hole.codes[i] != MISSING
+                    && (hole.from[i] - hole.to[i - 1]).partial_cmp(&gap)
+                        != Some(std::cmp::Ordering::Greater)
+                {
+                    i += 1;
+                }
+                f(start..i);
+            }
+        }
+        Direction::Up => {
+            let mut i = n;
+            while i > 0 {
+                if hole.codes[i - 1] == MISSING {
+                    i -= 1;
+                    continue;
+                }
+                let end = i;
+                i -= 1;
+                while i > 0
+                    && hole.codes[i - 1] != MISSING
+                    && (hole.from[i] - hole.to[i - 1]).partial_cmp(&gap)
+                        != Some(std::cmp::Ordering::Greater)
+                {
+                    i -= 1;
+                }
+                f(i..end);
+            }
+        }
     }
 }
 

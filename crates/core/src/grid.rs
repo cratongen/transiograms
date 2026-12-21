@@ -1,7 +1,8 @@
 //! Axis-aligned grids (x fastest), snapped hard data and per-cell results.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::codes::{Code, MISSING};
@@ -46,30 +47,36 @@ impl Grid {
         })
     }
 
+    #[inline]
     pub fn n_cells(&self) -> usize {
         self.count.iter().product()
     }
 
+    #[inline]
     pub fn is_2d(&self) -> bool {
         self.count[2] == 1
     }
 
+    #[inline]
     pub fn index(&self, ijk: [usize; 3]) -> usize {
         ijk[0] + self.count[0] * (ijk[1] + self.count[1] * ijk[2])
     }
 
+    #[inline]
     pub fn ijk(&self, index: usize) -> [usize; 3] {
         let [nx, ny, _] = self.count;
-        [index % nx, (index / nx) % ny, index / (nx * ny)]
+        let q = index / nx;
+        [index % nx, q % ny, q / ny]
     }
 
+    #[inline]
     pub fn centroid(&self, index: usize) -> [f64; 3] {
         let ijk = self.ijk(index);
         std::array::from_fn(|a| self.origin[a] + (ijk[a] as f64 + 0.5) * self.size[a])
     }
 
-    /// Cells are `[o + i s, o + (i + 1) s)`; the far face of the last cell is included.
-    pub fn locate(&self, xyz: [f64; 3]) -> Option<usize> {
+    #[inline]
+    fn locate_ijk(&self, xyz: [f64; 3]) -> Option<[usize; 3]> {
         let mut ijk = [0usize; 3];
         for a in 0..3 {
             let f = (xyz[a] - self.origin[a]) / self.size[a];
@@ -78,9 +85,16 @@ impl Grid {
             }
             ijk[a] = (f.floor() as usize).min(self.count[a] - 1);
         }
-        Some(self.index(ijk))
+        Some(ijk)
     }
 
+    /// Cells are `[o + i s, o + (i + 1) s)`; the far face of the last cell is included.
+    #[inline]
+    pub fn locate(&self, xyz: [f64; 3]) -> Option<usize> {
+        self.locate_ijk(xyz).map(|ijk| self.index(ijk))
+    }
+
+    #[inline]
     pub fn offset(&self, index: usize, d: [i64; 3]) -> Option<usize> {
         let ijk = self.ijk(index);
         let mut out = [0usize; 3];
@@ -95,6 +109,7 @@ impl Grid {
     }
 
     /// `d * size`.
+    #[inline]
     pub fn lag(&self, d: [i64; 3]) -> [f64; 3] {
         std::array::from_fn(|a| d[a] as f64 * self.size[a])
     }
@@ -127,20 +142,29 @@ impl Grid {
         }
         self.check_mask(mask)?;
         let mut outside = 0;
-        let mut cells: BTreeMap<usize, (f64, Code, bool)> = BTreeMap::new();
+        let mut map: HashMap<usize, (f64, Code, bool)> =
+            HashMap::with_capacity(coords.len().min(self.n_cells()));
         for (&xyz, &code) in coords.iter().zip(codes) {
-            let cell = match self.locate(xyz) {
-                Some(c) if code != MISSING && mask.is_none_or(|m| m[c]) => c,
-                _ => {
-                    outside += 1;
-                    continue;
-                }
+            if code == MISSING {
+                outside += 1;
+                continue;
+            }
+            let Some(ijk) = self.locate_ijk(xyz) else {
+                outside += 1;
+                continue;
             };
-            let c = self.centroid(cell);
-            let d2: f64 = (0..3).map(|a| (xyz[a] - c[a]).powi(2)).sum();
-            match cells.get_mut(&cell) {
+            let cell = self.index(ijk);
+            if mask.is_some_and(|m| !m[cell]) {
+                outside += 1;
+                continue;
+            }
+            let dx = xyz[0] - (self.origin[0] + (ijk[0] as f64 + 0.5) * self.size[0]);
+            let dy = xyz[1] - (self.origin[1] + (ijk[1] as f64 + 0.5) * self.size[1]);
+            let dz = xyz[2] - (self.origin[2] + (ijk[2] as f64 + 0.5) * self.size[2]);
+            let d2 = dx * dx + dy * dy + dz * dz;
+            match map.get_mut(&cell) {
                 None => {
-                    cells.insert(cell, (d2, code, false));
+                    map.insert(cell, (d2, code, false));
                 }
                 Some(entry) => {
                     entry.2 |= entry.1 != code;
@@ -151,10 +175,25 @@ impl Grid {
                 }
             }
         }
+        let mut entries: Vec<(usize, Code, bool)> = map
+            .into_iter()
+            .map(|(cell, (_, code, conflict))| (cell, code, conflict))
+            .collect();
+        entries.sort_unstable_by_key(|&(cell, _, _)| cell);
+        let mut cells = Vec::with_capacity(entries.len());
+        let mut out_codes = Vec::with_capacity(entries.len());
+        let mut conflicts = 0usize;
+        for (cell, code, conflict) in entries {
+            cells.push(cell);
+            out_codes.push(code);
+            if conflict {
+                conflicts += 1;
+            }
+        }
         Ok(Snapped {
-            cells: cells.keys().copied().collect(),
-            codes: cells.values().map(|v| v.1).collect(),
-            conflicts: cells.values().filter(|v| v.2).count(),
+            cells,
+            codes: out_codes,
+            conflicts,
             outside,
         })
     }
@@ -245,6 +284,27 @@ pub struct Realizations {
     pub objective: Vec<Vec<f64>>,
 }
 
+#[inline]
+fn cell_prediction(row: &[f64], k: usize, inv_ln_k: f64) -> (Code, f64) {
+    let mut best = 0usize;
+    let mut best_val = f64::NEG_INFINITY;
+    let mut h = 0.0f64;
+    for (i, &p) in row.iter().enumerate() {
+        if p.is_nan() {
+            return (MISSING, f64::NAN);
+        }
+        if i == 0 || p > best_val {
+            best = i;
+            best_val = p;
+        }
+        if p > 0.0 {
+            h -= p * p.ln();
+        }
+    }
+    let ent = if k == 1 { 0.0 } else { h * inv_ln_k };
+    (best as Code, ent)
+}
+
 impl Prediction {
     /// Argmax with ties to the lowest index; entropy `-sum p ln p / ln k` (0 when k = 1).
     pub fn from_probabilities(k: usize, probabilities: Vec<f64>, corrected: f64) -> Self {
@@ -252,18 +312,26 @@ impl Prediction {
             k > 0 && probabilities.len().is_multiple_of(k),
             "probabilities must hold k values per cell"
         );
-        let mut most_likely = Vec::with_capacity(probabilities.len() / k);
-        let mut entropy = Vec::with_capacity(probabilities.len() / k);
-        for row in probabilities.chunks(k) {
-            if row.iter().any(|p| p.is_nan()) {
-                most_likely.push(MISSING);
-                entropy.push(f64::NAN);
-                continue;
+        let n_cells = probabilities.len() / k;
+        let inv_ln_k = if k == 1 { 0.0 } else { 1.0 / (k as f64).ln() };
+        let mut most_likely = vec![0 as Code; n_cells];
+        let mut entropy = vec![0.0f64; n_cells];
+        if n_cells >= 4096 {
+            most_likely
+                .par_iter_mut()
+                .zip(entropy.par_iter_mut())
+                .zip(probabilities.par_chunks_exact(k))
+                .for_each(|((ml, ent), row)| {
+                    (*ml, *ent) = cell_prediction(row, k, inv_ln_k);
+                });
+        } else {
+            for ((ml, ent), row) in most_likely
+                .iter_mut()
+                .zip(entropy.iter_mut())
+                .zip(probabilities.chunks_exact(k))
+            {
+                (*ml, *ent) = cell_prediction(row, k, inv_ln_k);
             }
-            let best = crate::numerics::argmax(row.iter().copied());
-            most_likely.push(best as Code);
-            let h: f64 = row.iter().filter(|&&p| p > 0.0).map(|&p| -p * p.ln()).sum();
-            entropy.push(if k == 1 { 0.0 } else { h / (k as f64).ln() });
         }
         Self {
             k,
@@ -332,5 +400,26 @@ mod tests {
             Prediction::from_probabilities(2, vec![0.5, 0.5, 1.0, 0.0, f64::NAN, f64::NAN], 0.0);
         assert_eq!(p.most_likely, vec![0, 0, MISSING]);
         assert!((p.entropy[0] - 1.0).abs() < 1e-15 && p.entropy[1] == 0.0 && p.entropy[2].is_nan());
+        assert!(p.entropy[1].is_sign_positive());
+
+        // Exercise parallel path (n_cells >= 4096) with ties, deterministic rows, and NaN rows.
+        let n = 5000usize;
+        let mut probs = Vec::with_capacity(n * 3);
+        for i in 0..n {
+            match i % 4 {
+                0 => probs.extend_from_slice(&[0.5, 0.5, 0.0]),
+                1 => probs.extend_from_slice(&[0.0, 1.0, 0.0]),
+                2 => probs.extend_from_slice(&[0.2, f64::NAN, 0.8]),
+                _ => probs.extend_from_slice(&[0.1, 0.2, 0.7]),
+            }
+        }
+        let big = Prediction::from_probabilities(3, probs, 0.0);
+        assert_eq!(big.most_likely[0], 0);
+        assert_eq!(big.most_likely[1], 1);
+        assert_eq!(big.entropy[1], 0.0);
+        assert!(big.entropy[1].is_sign_positive());
+        assert_eq!(big.most_likely[2], MISSING);
+        assert!(big.entropy[2].is_nan());
+        assert_eq!(big.most_likely[3], 2);
     }
 }

@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, convergence, invalid};
-use crate::numerics::{expm_rate, gth_stationary, logm_stochastic, quasi_independence};
+use crate::numerics::{
+    expm_rate, gth_stationary, logm_stochastic, mat_to_rm, matmul_rm, quasi_independence, rm_to_mat,
+};
 use crate::{Mat, ROW_TOL};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,22 +140,59 @@ impl TransitionMatrix {
         gth_stationary(&self.p)
     }
 
-    /// `P^n` by repeated squaring.
+    /// `P^n` by repeated squaring with scratch reuse (stack-allocated for `k <= 8`).
     pub fn power(&self, n: u64) -> Mat {
         let k = self.k();
-        let mut result = Mat::identity(k, k);
-        let mut base = self.p.clone();
-        let mut n = n;
-        while n > 0 {
-            if n & 1 == 1 {
-                result = &result * &base;
-            }
-            n >>= 1;
-            if n > 0 {
-                base = &base * &base;
-            }
+        if n == 0 {
+            return Mat::identity(k, k);
         }
-        result
+        if n == 1 {
+            return self.p.clone();
+        }
+        let nn = k * k;
+        if k <= 8 {
+            let mut result = [0.0f64; 64];
+            let mut base = [0.0f64; 64];
+            let mut scratch = [0.0f64; 64];
+            for i in 0..k {
+                result[i * k + i] = 1.0;
+            }
+            mat_to_rm(&self.p, &mut base[..nn]);
+            let mut n = n;
+            while n > 0 {
+                if n & 1 == 1 {
+                    matmul_rm(&result[..nn], &base[..nn], &mut scratch[..nn], k);
+                    result[..nn].copy_from_slice(&scratch[..nn]);
+                }
+                n >>= 1;
+                if n > 0 {
+                    matmul_rm(&base[..nn], &base[..nn], &mut scratch[..nn], k);
+                    base[..nn].copy_from_slice(&scratch[..nn]);
+                }
+            }
+            rm_to_mat(&result[..nn], k)
+        } else {
+            let mut result = vec![0.0f64; nn];
+            for i in 0..k {
+                result[i * k + i] = 1.0;
+            }
+            let mut base = vec![0.0f64; nn];
+            mat_to_rm(&self.p, &mut base);
+            let mut scratch = vec![0.0f64; nn];
+            let mut n = n;
+            while n > 0 {
+                if n & 1 == 1 {
+                    matmul_rm(&result, &base, &mut scratch, k);
+                    std::mem::swap(&mut result, &mut scratch);
+                }
+                n >>= 1;
+                if n > 0 {
+                    matmul_rm(&base, &base, &mut scratch, k);
+                    std::mem::swap(&mut base, &mut scratch);
+                }
+            }
+            rm_to_mat(&result, k)
+        }
     }
 
     /// Time reversal `P*_ij = pi_j P_ji / pi_i` for a stationary law `pi`.
@@ -214,12 +253,43 @@ pub fn check_probabilities(p: &[f64], k: usize) -> Result<()> {
     Ok(())
 }
 
-/// Divides each row with positive sum by its sum.
+/// Divides each row with positive sum by its sum (contiguous column-major two-pass).
 pub fn normalise_rows(m: &mut Mat) {
-    for mut row in m.row_iter_mut() {
-        let sum: f64 = row.iter().sum();
-        if sum > 0.0 {
-            row /= sum;
+    let (nrows, ncols) = m.shape();
+    if nrows == 0 || ncols == 0 {
+        return;
+    }
+    let data = m.as_mut_slice();
+    if nrows <= 64 {
+        let mut sums = [0.0f64; 64];
+        let sums = &mut sums[..nrows];
+        for col in data.chunks_exact(nrows) {
+            for i in 0..nrows {
+                sums[i] += col[i];
+            }
+        }
+        for s in sums.iter_mut() {
+            *s = if *s > 0.0 { 1.0 / *s } else { 1.0 };
+        }
+        for col in data.chunks_exact_mut(nrows) {
+            for i in 0..nrows {
+                col[i] *= sums[i];
+            }
+        }
+    } else {
+        let mut sums = vec![0.0f64; nrows];
+        for col in data.chunks_exact(nrows) {
+            for i in 0..nrows {
+                sums[i] += col[i];
+            }
+        }
+        for s in sums.iter_mut() {
+            *s = if *s > 0.0 { 1.0 / *s } else { 1.0 };
+        }
+        for col in data.chunks_exact_mut(nrows) {
+            for i in 0..nrows {
+                col[i] *= sums[i];
+            }
         }
     }
 }
@@ -549,5 +619,41 @@ impl RateMatrix {
         (0..k).all(|i| {
             (0..k).all(|j| (p[i] * self.q[(i, j)] - p[j] * self.q[(j, i)]).abs() <= tol * scale)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_and_normalise_rows_small_and_large() {
+        for k in [2usize, 4, 8, 10] {
+            let mut m = Mat::from_fn(k, k, |i, j| ((i * 7 + j * 3) % 11 + 1) as f64);
+            normalise_rows(&mut m);
+            for i in 0..k {
+                assert!((m.row(i).sum() - 1.0).abs() < 1e-14);
+            }
+            let tm = TransitionMatrix::new(m.clone()).unwrap();
+            for n in [0u64, 1, 2, 5, 13] {
+                let got = tm.power(n);
+                let expected = if n == 0 {
+                    Mat::identity(k, k)
+                } else {
+                    m.pow(n as u32)
+                };
+                assert!((&got - &expected).amax() < 1e-13, "k={k} n={n}");
+            }
+        }
+        // Exercise nrows > 64 and zero-sum row preservation in normalise_rows.
+        let mut big = Mat::from_fn(70, 5, |i, j| if i == 35 { 0.0 } else { (i + j + 1) as f64 });
+        normalise_rows(&mut big);
+        for i in 0..70 {
+            if i == 35 {
+                assert_eq!(big.row(i).sum(), 0.0);
+            } else {
+                assert!((big.row(i).sum() - 1.0).abs() < 1e-14);
+            }
+        }
     }
 }
