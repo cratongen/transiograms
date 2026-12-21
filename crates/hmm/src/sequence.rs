@@ -15,15 +15,31 @@ pub struct Clamp {
     pub allowed: Vec<bool>,
 }
 
+impl AsRef<Sequence> for Sequence {
+    #[inline]
+    fn as_ref(&self) -> &Sequence {
+        self
+    }
+}
+
+impl AsRef<Clamp> for Clamp {
+    #[inline]
+    fn as_ref(&self) -> &Clamp {
+        self
+    }
+}
+
 impl Sequence {
+    #[inline]
     pub(crate) fn row(&self, t: usize) -> &[f64] {
         &self.x[t * self.d..(t + 1) * self.d]
     }
 }
 
 impl Clamp {
-    pub(crate) fn allows(&self, t: usize, j: usize) -> bool {
-        self.allowed[t * self.k + j]
+    #[inline]
+    pub(crate) fn row(&self, t: usize) -> &[bool] {
+        &self.allowed[t * self.k..(t + 1) * self.k]
     }
 
     /// The single allowed state at step `t`, if exactly one.
@@ -93,11 +109,25 @@ pub(crate) fn check_sequence(
     Ok(())
 }
 
+#[doc(hidden)]
+pub fn check_sequence_validated(
+    seq: &Sequence,
+    clamp: Option<&Clamp>,
+    n: usize,
+    d: usize,
+    k: usize,
+    symbols: Option<usize>,
+) -> Result<()> {
+    check_sequence(seq, clamp, n, d, k, symbols)
+}
+
 /// Per-channel population variance of the observed values, pooled over sequences in order.
-pub fn pooled_moments(data: &[Sequence]) -> (Vec<f64>, Vec<f64>) {
-    let d = data.first().map_or(0, |s| s.d);
+#[doc(hidden)]
+pub fn pooled_moments_of<S: AsRef<Sequence>>(data: &[S]) -> (Vec<f64>, Vec<f64>) {
+    let d = data.first().map_or(0, |s| s.as_ref().d);
     let (mut n, mut mean, mut m2) = (vec![0.0; d], vec![0.0; d], vec![0.0; d]);
     for seq in data {
+        let seq = seq.as_ref();
         for t in 0..seq.t {
             for (c, &v) in seq.row(t).iter().enumerate() {
                 if v.is_nan() {
@@ -114,4 +144,9 @@ pub fn pooled_moments(data: &[Sequence]) -> (Vec<f64>, Vec<f64>) {
         .map(|c| if n[c] > 0.0 { m2[c] / n[c] } else { 0.0 })
         .collect();
     (mean, var)
+}
+
+/// Per-channel population variance of the observed values, pooled over sequences in order.
+pub fn pooled_moments(data: &[Sequence]) -> (Vec<f64>, Vec<f64>) {
+    pooled_moments_of(data)
 }

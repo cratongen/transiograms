@@ -3,18 +3,18 @@ use std::collections::HashMap;
 use rayon::prelude::*;
 use transiograms_core::error::check_non_negative;
 use transiograms_core::nalgebra::Cholesky;
-use transiograms_core::numerics::{gth_stationary, logsumexp};
+use transiograms_core::numerics::{gth_stationary, logsumexp_no_nan};
 use transiograms_core::rng::tag;
 use transiograms_core::{Error, Mat, Result, Stream, convergence, invalid};
 
 use crate::emission::{
     Categorical, CovarianceType, Emission, Family, GaussDensity, Gaussian, GaussianMixture,
-    Poisson, chol_logdet, observed,
+    Poisson, PreparedEmissions, chol_logdet, observed,
 };
-use crate::forward_backward::Pass;
+use crate::forward_backward::{Pass, compute_emission_logs_rm, forward_backward_rm};
 use crate::init::{check_data, initial_emissions, label_counts};
-use crate::model::{FitOptions, FitReport, Hmm, Ordering, n_observed, validate_emissions};
-use crate::sequence::{Clamp, Sequence, pooled_moments};
+use crate::model::{FitOptions, FitReport, Hmm, Ordering, n_observed_of, validate_emissions};
+use crate::sequence::{Clamp, Sequence, pooled_moments_of};
 
 pub fn validate_fit_options(opts: &FitOptions, family: &Family) -> Result<()> {
     opts.priors.validate()?;
@@ -75,15 +75,46 @@ pub fn update_simplex(
 }
 
 pub fn update_transition(transition: &mut Mat, xi: &Mat, prior: f64, require_count: bool) {
-    for i in 0..transition.nrows() {
-        let row: Vec<f64> = transition.row(i).iter().copied().collect();
-        let counts: Vec<f64> = xi.row(i).iter().copied().collect();
+    let k = transition.nrows();
+    let mut row = vec![0.0; k];
+    let mut counts = vec![0.0; k];
+    for i in 0..k {
+        for j in 0..k {
+            row[j] = transition[(i, j)];
+            counts[j] = xi[(i, j)];
+        }
         if let Some(updated) = update_simplex(&row, &counts, prior, require_count) {
             for (j, v) in updated.into_iter().enumerate() {
                 transition[(i, j)] = v;
             }
         }
     }
+}
+
+/// Parallel M-step for all states' emissions given per-sequence `t x K` occupancies (zero-copy
+/// column slices from column-major `gamma`).
+#[doc(hidden)]
+pub fn update_emissions_of<S: AsRef<Sequence> + Sync>(
+    emissions: &[Emission],
+    data: &[S],
+    gammas: &[&Mat],
+    eps: f64,
+    v: &[f64],
+) -> Result<Vec<Emission>> {
+    emissions
+        .par_iter()
+        .enumerate()
+        .map(|(j, e)| {
+            let w: Vec<&[f64]> = gammas
+                .iter()
+                .map(|g| {
+                    let tn = g.nrows();
+                    &g.as_slice()[j * tn..(j + 1) * tn]
+                })
+                .collect();
+            update_emission_slices(e, j, data, &w, eps, v)
+        })
+        .collect()
 }
 
 /// Parallel M-step for all states' emissions given per-sequence `t x K` occupancies.
@@ -94,17 +125,7 @@ pub fn update_emissions(
     eps: f64,
     v: &[f64],
 ) -> Result<Vec<Emission>> {
-    emissions
-        .par_iter()
-        .enumerate()
-        .map(|(j, e)| {
-            let w: Vec<Vec<f64>> = gammas
-                .iter()
-                .map(|g| g.column(j).iter().copied().collect())
-                .collect();
-            update_emission(e, j, data, &w, eps, v)
-        })
-        .collect()
+    update_emissions_of(emissions, data, gammas, eps, v)
 }
 
 pub fn emission_mean_key(emissions: &[Emission]) -> Result<Vec<f64>> {
@@ -146,12 +167,12 @@ pub fn ensure_pd(s: &mut Mat, err: fn(String) -> Error, msg: &str) -> Result<()>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn init_restart(
+fn init_restart<S: AsRef<Sequence>, C: AsRef<Clamp>>(
     template: Option<&Hmm>,
     k: usize,
     family: &Family,
-    data: &[Sequence],
-    clamps: Option<&[Clamp]>,
+    data: &[S],
+    clamps: Option<&[C]>,
     opts: &FitOptions,
     v: &[f64],
     stream: &mut Stream,
@@ -194,7 +215,7 @@ fn init_restart(
     };
     let model = Hmm::new(start, transition, emissions)?;
     for (n, seq) in data.iter().enumerate() {
-        model.check_sequence(seq, clamps.map(|c| &c[n]), n)?;
+        model.check_sequence(seq.as_ref(), clamps.map(|c| c[n].as_ref()), n)?;
     }
     Ok(model)
 }
@@ -232,10 +253,24 @@ impl Hmm {
         opts: &FitOptions,
         keys: &[u64],
     ) -> Result<(Hmm, FitReport)> {
+        Self::fit_restarts_with_keys_of(template, k, family, data, clamps, opts, keys)
+    }
+
+    /// Generic zero-clone entry point accepting `&[Sequence]` or `&[&Sequence]`.
+    #[doc(hidden)]
+    pub fn fit_restarts_with_keys_of<S: AsRef<Sequence> + Sync, C: AsRef<Clamp> + Sync>(
+        template: Option<&Hmm>,
+        k: usize,
+        family: &Family,
+        data: &[S],
+        clamps: Option<&[C]>,
+        opts: &FitOptions,
+        keys: &[u64],
+    ) -> Result<(Hmm, FitReport)> {
         validate_fit_options(opts, family)?;
         check_data(k, family, data, clamps)?;
-        let (_, v) = pooled_moments(data);
-        let n_obs = n_observed(data).max(1) as f64;
+        let (_, v) = pooled_moments_of(data);
+        let n_obs = n_observed_of(data).max(1) as f64;
         let ip = opts.init_params;
         let restarts = if template.is_none() || ip.start || ip.transition || ip.emission {
             opts.n_init.max(1)
@@ -259,10 +294,10 @@ impl Hmm {
         Ok((model, report))
     }
 
-    fn em(
+    fn em<S: AsRef<Sequence> + Sync, C: AsRef<Clamp> + Sync>(
         mut self,
-        data: &[Sequence],
-        clamps: Option<&[Clamp]>,
+        data: &[S],
+        clamps: Option<&[C]>,
         opts: &FitOptions,
         v: &[f64],
         n_obs: f64,
@@ -271,12 +306,17 @@ impl Hmm {
         let mut converged = false;
         let mut m_steps = 0;
         loop {
+            let tables = self.tables();
+            let prepared = PreparedEmissions::new(&self.emissions);
             let stats: Vec<Pass> = data
                 .par_iter()
                 .enumerate()
                 .map(|(n, seq)| {
-                    let lb = self.emission_logs(seq, clamps.map(|c| &c[n]));
-                    self.forward_backward(&lb, opts.implementation, n)
+                    let seq = seq.as_ref();
+                    let clamp = clamps.map(|c| c[n].as_ref());
+                    let mut lb_rm = Vec::new();
+                    compute_emission_logs_rm(&prepared, seq, clamp, &mut lb_rm);
+                    forward_backward_rm(&tables, &lb_rm, seq.t, opts.implementation, n)
                 })
                 .collect::<Result<_>>()?;
             let obj = stats.iter().map(|s| s.ll).sum::<f64>() + self.log_prior(&opts.priors, v);
@@ -315,9 +355,9 @@ impl Hmm {
         ))
     }
 
-    fn m_step(
+    fn m_step<S: AsRef<Sequence> + Sync>(
         &mut self,
-        data: &[Sequence],
+        data: &[S],
         stats: &[Pass],
         opts: &FitOptions,
         v: &[f64],
@@ -333,14 +373,15 @@ impl Hmm {
             }
         }
         if p.transition {
-            let xi = stats
-                .iter()
-                .fold(Mat::zeros(k, k), |acc, s| acc + &s.xi_sum);
+            let mut xi = Mat::zeros(k, k);
+            for s in stats {
+                xi += &s.xi_sum;
+            }
             update_transition(&mut self.transition, &xi, pr.transition, true);
         }
         if p.emission {
             let gammas: Vec<&Mat> = stats.iter().map(|s| &s.gamma).collect();
-            self.emissions = update_emissions(&self.emissions, data, &gammas, pr.covariance, v)?;
+            self.emissions = update_emissions_of(&self.emissions, data, &gammas, pr.covariance, v)?;
         }
         Ok(())
     }
@@ -374,6 +415,18 @@ pub fn update_emission(
     eps: f64,
     v: &[f64],
 ) -> Result<Emission> {
+    let slices: Vec<&[f64]> = w.iter().map(Vec::as_slice).collect();
+    update_emission_slices(e, state, data, &slices, eps, v)
+}
+
+fn update_emission_slices<S: AsRef<Sequence>>(
+    e: &Emission,
+    state: usize,
+    data: &[S],
+    w: &[&[f64]],
+    eps: f64,
+    v: &[f64],
+) -> Result<Emission> {
     if e.frozen() {
         return Ok(e.clone());
     }
@@ -381,7 +434,8 @@ pub fn update_emission(
         Emission::Categorical(c) => {
             let m = c.probabilities.len();
             let mut num = vec![c.pseudocount; m];
-            for (seq, ws) in data.iter().zip(w) {
+            for (seq, &ws) in data.iter().zip(w) {
+                let seq = seq.as_ref();
                 for t in 0..seq.t {
                     let x = seq.x[t];
                     if !x.is_nan() {
@@ -402,12 +456,19 @@ pub fn update_emission(
         Emission::Poisson(p) => {
             let d = p.rate.len();
             let (mut g, mut s) = (vec![0.0; d], vec![0.0; d]);
-            for (seq, ws) in data.iter().zip(w) {
+            for (seq, &ws) in data.iter().zip(w) {
+                let seq = seq.as_ref();
                 for t in 0..seq.t {
-                    for (c, &x) in seq.row(t).iter().enumerate() {
+                    let wt = ws[t];
+                    if wt <= 0.0 {
+                        continue;
+                    }
+                    let row = seq.row(t);
+                    for c in 0..d {
+                        let x = row[c];
                         if !x.is_nan() {
-                            g[c] += ws[t];
-                            s[c] += ws[t] * x;
+                            g[c] += wt;
+                            s[c] = wt.mul_add(x, s[c]);
                         }
                     }
                 }
@@ -419,38 +480,45 @@ pub fn update_emission(
                 frozen: false,
             })
         }
-        Emission::Gaussian(g) => Emission::Gaussian(update_gaussian(g, data, w, eps, v, state)?),
+        Emission::Gaussian(g) => {
+            Emission::Gaussian(update_gaussian_slices(g, data, w, eps, v, state)?)
+        }
         Emission::Mixture(mix) => {
             let nm = mix.components.len();
             let mut dens = GaussDensity::from_mixture(mix);
             let mut r: Vec<Vec<Vec<f64>>> = vec![Vec::with_capacity(data.len()); nm];
             let mut terms = vec![0.0; nm];
-            for (seq, ws) in data.iter().zip(w) {
+            let mut mass = vec![0.0; nm];
+            for (seq, &ws) in data.iter().zip(w) {
+                let seq = seq.as_ref();
                 let mut rs = vec![vec![0.0; seq.t]; nm];
                 for t in 0..seq.t {
+                    let wt = ws[t];
+                    if wt <= 0.0 {
+                        continue;
+                    }
                     let x = seq.row(t);
-                    if ws[t] <= 0.0 || x.iter().all(|v| v.is_nan()) {
+                    let any_nan = x.iter().any(|v| v.is_nan());
+                    if any_nan && x.iter().all(|v| v.is_nan()) {
                         continue;
                     }
                     for (m, (lw, g)) in dens.iter_mut().enumerate() {
-                        terms[m] = *lw + g.log_density(x);
+                        terms[m] = *lw + g.log_density_known_nan(x, !any_nan);
                     }
-                    let lb = logsumexp(&terms);
+                    let lb = logsumexp_no_nan(&terms);
                     if lb == f64::NEG_INFINITY {
                         continue;
                     }
                     for m in 0..nm {
-                        rs[m][t] = ws[t] * (terms[m] - lb).exp();
+                        let val = wt * (terms[m] - lb).exp();
+                        rs[m][t] = val;
+                        mass[m] += val;
                     }
                 }
                 for (m, rm) in rs.into_iter().enumerate() {
                     r[m].push(rm);
                 }
             }
-            let mass: Vec<f64> = r
-                .iter()
-                .map(|rm| rm.iter().flatten().sum::<f64>())
-                .collect();
             let total: f64 = mass.iter().sum();
             if total <= 0.0 {
                 return Ok(e.clone());
@@ -459,7 +527,10 @@ pub fn update_emission(
                 .components
                 .iter()
                 .zip(&r)
-                .map(|(g, rm)| update_gaussian(g, data, rm, eps, v, state))
+                .map(|(g, rm)| {
+                    let slices: Vec<&[f64]> = rm.iter().map(Vec::as_slice).collect();
+                    update_gaussian_slices(g, data, &slices, eps, v, state)
+                })
                 .collect::<Result<Vec<_>>>()?;
             Emission::Mixture(GaussianMixture {
                 weights: mass.iter().map(|m| m / total).collect(),
@@ -471,7 +542,7 @@ pub fn update_emission(
 }
 
 /// Conditional moments of the missing block given the observed one, per missingness pattern:
-/// `K = S_mo S_oo^-1` and `Cov = S_mm - K S_om`.
+/// `K = S_mo S_oo^-1` and symmetric `Cov = S_mm - K S_om`.
 type CondMoments = Option<(Vec<usize>, Vec<usize>, Mat, Mat)>;
 
 fn conditional(s: &Mat, obs: &[usize]) -> CondMoments {
@@ -482,14 +553,15 @@ fn conditional(s: &Mat, obs: &[usize]) -> CondMoments {
     let smm = s.select_rows(&mis).select_columns(&mis);
     let chol = Cholesky::new(soo)?;
     let kmo = chol.solve(&smo.transpose()).transpose();
-    let cov = &smm - &kmo * smo.transpose();
+    let cov_raw = &smm - &kmo * smo.transpose();
+    let cov = (&cov_raw + cov_raw.transpose()) * 0.5;
     Some((obs.to_vec(), mis, kmo, cov))
 }
 
-fn update_gaussian(
+fn update_gaussian_slices<S: AsRef<Sequence>>(
     old: &Gaussian,
-    data: &[Sequence],
-    w: &[Vec<f64>],
+    data: &[S],
+    w: &[&[f64]],
     eps: f64,
     v: &[f64],
     state: usize,
@@ -500,53 +572,84 @@ fn update_gaussian(
         CovarianceType::Full => {
             let mut wsum = 0.0;
             let mut mean = vec![0.0; d];
-            let mut c = Mat::zeros(d, d);
-            let mut cache: HashMap<Vec<usize>, CondMoments> = HashMap::new();
+            let mut c_rm = vec![0.0; d * d];
+            let mut cache_mask: HashMap<u64, CondMoments> = HashMap::new();
+            let mut cache_vec: HashMap<Vec<usize>, CondMoments> = HashMap::new();
             let mut xhat = vec![0.0; d];
             let mut delta = vec![0.0; d];
-            for (seq, ws) in data.iter().zip(w) {
+            for (seq, &ws) in data.iter().zip(w) {
+                let seq = seq.as_ref();
                 for t in 0..seq.t {
                     let wt = ws[t];
-                    let x = seq.row(t);
                     if wt <= 0.0 {
                         continue;
                     }
-                    let obs = observed(x);
-                    if obs.is_empty() {
-                        continue;
-                    }
-                    xhat.copy_from_slice(x);
-                    if obs.len() < d {
-                        let entry = cache
-                            .entry(obs.clone())
-                            .or_insert_with(|| conditional(&old.covariance, &obs));
-                        let Some((o, m, kmo, cm)) = entry.as_ref() else {
+                    let x = seq.row(t);
+                    let has_nan = x.iter().any(|v| v.is_nan());
+                    let x_eff: &[f64] = if !has_nan {
+                        x
+                    } else {
+                        let entry_ref: &CondMoments = if d <= 64 {
+                            let mut mask = 0u64;
+                            for (a, &xa) in x.iter().enumerate() {
+                                if !xa.is_nan() {
+                                    mask |= 1u64 << a;
+                                }
+                            }
+                            if mask == 0 {
+                                continue;
+                            }
+                            cache_mask.entry(mask).or_insert_with(|| {
+                                let mut obs = Vec::with_capacity(mask.count_ones() as usize);
+                                let mut m = mask;
+                                while m != 0 {
+                                    let idx = m.trailing_zeros() as usize;
+                                    m &= m - 1;
+                                    obs.push(idx);
+                                }
+                                conditional(&old.covariance, &obs)
+                            })
+                        } else {
+                            let obs = observed(x);
+                            if obs.is_empty() {
+                                continue;
+                            }
+                            cache_vec
+                                .entry(obs.clone())
+                                .or_insert_with(|| conditional(&old.covariance, &obs))
+                        };
+                        let Some((o, m, kmo, cm)) = entry_ref.as_ref() else {
                             return convergence(format!(
                                 "covariance of state {state} is not positive definite"
                             ));
                         };
+                        xhat.copy_from_slice(x);
                         for (a, &ma) in m.iter().enumerate() {
-                            xhat[ma] = old.mean[ma]
-                                + o.iter()
-                                    .enumerate()
-                                    .map(|(b, &ob)| kmo[(a, b)] * (x[ob] - old.mean[ob]))
-                                    .sum::<f64>();
-                            for (b, &mb) in m.iter().enumerate() {
-                                c[(ma, mb)] += wt * cm[(a, b)];
+                            let mut acc = old.mean[ma];
+                            for (b, &ob) in o.iter().enumerate() {
+                                acc = kmo[(a, b)].mul_add(x[ob] - old.mean[ob], acc);
+                            }
+                            xhat[ma] = acc;
+                            for (b, &mb) in m.iter().enumerate().skip(a) {
+                                c_rm[ma * d + mb] = wt.mul_add(cm[(a, b)], c_rm[ma * d + mb]);
                             }
                         }
-                    }
-                    // Weighted West update: C += w (x - mean_old)(x - mean_new)^T, written
-                    // as w (1 - w / W) delta delta^T to stay exactly symmetric.
+                        &xhat
+                    };
+                    // Weighted West update on upper triangle: C += w (1 - w / W) delta delta^T.
                     wsum += wt;
-                    let f = wt * (1.0 - wt / wsum);
+                    let alpha = wt / wsum;
+                    let f = wt * (1.0 - alpha);
                     for a in 0..d {
-                        delta[a] = xhat[a] - mean[a];
-                        mean[a] += wt / wsum * delta[a];
+                        let da = x_eff[a] - mean[a];
+                        delta[a] = da;
+                        mean[a] = alpha.mul_add(da, mean[a]);
                     }
                     for a in 0..d {
-                        for b in 0..d {
-                            c[(a, b)] += f * delta[a] * delta[b];
+                        let fa = f * delta[a];
+                        let row = &mut c_rm[a * d..a * d + d];
+                        for b in a..d {
+                            row[b] = fa.mul_add(delta[b], row[b]);
                         }
                     }
                 }
@@ -554,42 +657,74 @@ fn update_gaussian(
             if wsum <= 0.0 {
                 return Ok(old.clone());
             }
-            let s = if eps > 0.0 {
+            let denom = if eps > 0.0 {
                 for a in 0..d {
-                    c[(a, a)] += eps * vc(a);
+                    c_rm[a * d + a] += eps * vc(a);
                 }
-                c / (wsum + 1.0)
+                wsum + 1.0
             } else {
-                c / wsum
+                wsum
             };
-            let s = (&s + s.transpose()) * 0.5;
+            let mut s = Mat::zeros(d, d);
+            for a in 0..d {
+                let diag = c_rm[a * d + a] / denom;
+                s[(a, a)] = diag;
+                for b in (a + 1)..d {
+                    let val = c_rm[a * d + b] / denom;
+                    s[(a, b)] = val;
+                    s[(b, a)] = val;
+                }
+            }
             (mean, s)
         }
         CovarianceType::Diag | CovarianceType::Spherical => {
-            let (mut g, mut mean, mut c) = (vec![0.0; d], vec![0.0; d], vec![0.0; d]);
-            for (seq, ws) in data.iter().zip(w) {
+            // Division-free 2-pass sufficient statistics in deterministic 0..N order.
+            let mut g = vec![0.0; d];
+            let mut sx = vec![0.0; d];
+            for (seq, &ws) in data.iter().zip(w) {
+                let seq = seq.as_ref();
                 for t in 0..seq.t {
                     let wt = ws[t];
                     if wt <= 0.0 {
                         continue;
                     }
-                    for (a, &x) in seq.row(t).iter().enumerate() {
-                        if x.is_nan() {
-                            continue;
+                    let row = seq.row(t);
+                    for a in 0..d {
+                        let x = row[a];
+                        if !x.is_nan() {
+                            g[a] += wt;
+                            sx[a] = wt.mul_add(x, sx[a]);
                         }
-                        g[a] += wt;
-                        let delta = x - mean[a];
-                        mean[a] += wt / g[a] * delta;
-                        c[a] += wt * (1.0 - wt / g[a]) * delta * delta;
                     }
                 }
             }
             if g.iter().all(|x| *x <= 0.0) {
                 return Ok(old.clone());
             }
+            let mut mean = vec![0.0; d];
             for a in 0..d {
-                if g[a] <= 0.0 {
-                    mean[a] = old.mean[a];
+                mean[a] = if g[a] > 0.0 {
+                    sx[a] / g[a]
+                } else {
+                    old.mean[a]
+                };
+            }
+            let mut c = vec![0.0; d];
+            for (seq, &ws) in data.iter().zip(w) {
+                let seq = seq.as_ref();
+                for t in 0..seq.t {
+                    let wt = ws[t];
+                    if wt <= 0.0 {
+                        continue;
+                    }
+                    let row = seq.row(t);
+                    for a in 0..d {
+                        let x = row[a];
+                        if !x.is_nan() {
+                            let diff = x - mean[a];
+                            c[a] = (diff * diff).mul_add(wt, c[a]);
+                        }
+                    }
                 }
             }
             let s = if old.covariance_type == CovarianceType::Diag {

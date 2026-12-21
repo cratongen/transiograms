@@ -1,57 +1,109 @@
-use transiograms_core::numerics::argmax;
-use transiograms_core::{Mat, Result};
+use transiograms_core::Result;
 
-use crate::forward_backward::impossible;
-use crate::model::{Decoder, Hmm, Implementation};
+use crate::emission::PreparedEmissions;
+use crate::forward_backward::{compute_emission_logs_rm, impossible, log_gamma_rm, map_decode_rm};
+use crate::model::{Decoder, Hmm};
 use crate::sequence::{Clamp, Sequence};
 
-/// Max-product path; on ties the lowest lexicographic optimal path wins.
-/// `Err(t)` names the first step where every state scores `-inf`.
-pub(crate) fn viterbi_path(
+/// Cold-path forward reachability check returning the first step where every state scores `-inf`.
+#[cold]
+fn first_dead_step_rm(
     log_start: &[f64],
-    log_a: &Mat,
-    scores: &Mat,
-) -> std::result::Result<(Vec<u32>, f64), usize> {
-    let (tn, k) = scores.shape();
-    let mut delta: Vec<f64> = (0..k).map(|j| log_start[j] + scores[(0, j)]).collect();
+    log_a_row: &[f64],
+    scores_rm: &[f64],
+    tn: usize,
+    k: usize,
+) -> usize {
+    let mut delta: Vec<f64> = (0..k).map(|j| log_start[j] + scores_rm[j]).collect();
     let mut next = vec![0.0; k];
-    let dead = |v: &[f64]| v.iter().all(|x| *x == f64::NEG_INFINITY);
-    if dead(&delta) {
-        return Err(0);
+    if delta.iter().all(|&x| x == f64::NEG_INFINITY) {
+        return 0;
     }
     for t in 1..tn {
+        let s_t = &scores_rm[t * k..(t + 1) * k];
         for j in 0..k {
-            let best = (0..k)
-                .map(|i| delta[i] + log_a[(i, j)])
-                .fold(f64::NEG_INFINITY, f64::max);
-            next[j] = best + scores[(t, j)];
+            let mut best = f64::NEG_INFINITY;
+            for i in 0..k {
+                let c = delta[i] + log_a_row[i * k + j];
+                if c > best {
+                    best = c;
+                }
+            }
+            next[j] = best + s_t[j];
         }
         std::mem::swap(&mut delta, &mut next);
-        if dead(&delta) {
-            return Err(t);
+        if delta.iter().all(|&x| x == f64::NEG_INFINITY) {
+            return t;
         }
     }
-    let best = delta.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    // v[t][i]: best log score of x_t..x_T over paths starting in state i at t. Choosing each
+    tn - 1
+}
+
+/// Max-product path on row-major `scores_rm` (`tn * k`) and `log_a_row` (`k * k`); on ties the
+/// lowest lexicographic optimal path wins. `Err(t)` names the first step where every state scores
+/// `-inf`. Runs backward pass only on the hot path; checks forward reachability only if dead.
+pub(crate) fn viterbi_path_rm(
+    log_start: &[f64],
+    log_a_row: &[f64],
+    scores_rm: &[f64],
+    tn: usize,
+    k: usize,
+) -> std::result::Result<(Vec<u32>, f64), usize> {
+    // v[t * k + i]: best log score of x_t..x_T over paths starting in state i at t. Choosing each
     // state front to back as the lowest index that attains the optimum yields the lowest
-    // lexicographic optimal path (hmm.md section 10).
-    let mut v = Mat::zeros(tn, k);
-    for i in 0..k {
-        v[(tn - 1, i)] = scores[(tn - 1, i)];
-    }
+    // lexicographic optimal path.
+    let mut v = vec![0.0; tn * k];
+    v[(tn - 1) * k..tn * k].copy_from_slice(&scores_rm[(tn - 1) * k..tn * k]);
     for t in (0..tn - 1).rev() {
+        let (head, tail) = v.split_at_mut((t + 1) * k);
+        let v_t = &mut head[t * k..(t + 1) * k];
+        let v_next = &tail[..k];
+        let s_t = &scores_rm[t * k..(t + 1) * k];
         for i in 0..k {
-            let tail = (0..k)
-                .map(|j| log_a[(i, j)] + v[(t + 1, j)])
-                .fold(f64::NEG_INFINITY, f64::max);
-            v[(t, i)] = scores[(t, i)] + tail;
+            let si = s_t[i];
+            if si == f64::NEG_INFINITY {
+                v_t[i] = f64::NEG_INFINITY;
+                continue;
+            }
+            let la_i = &log_a_row[i * k..(i + 1) * k];
+            let mut best_tail = f64::NEG_INFINITY;
+            for j in 0..k {
+                let c = la_i[j] + v_next[j];
+                if c > best_tail {
+                    best_tail = c;
+                }
+            }
+            v_t[i] = si + best_tail;
         }
+    }
+    let mut best_idx = 0usize;
+    let mut best = f64::NEG_INFINITY;
+    for j in 0..k {
+        let c = log_start[j] + v[j];
+        if j == 0 || c > best {
+            best = c;
+            best_idx = j;
+        }
+    }
+    if best == f64::NEG_INFINITY {
+        return Err(first_dead_step_rm(log_start, log_a_row, scores_rm, tn, k));
     }
     let mut path = vec![0u32; tn];
-    path[0] = argmax((0..k).map(|j| log_start[j] + v[(0, j)])) as u32;
+    path[0] = best_idx as u32;
     for t in 1..tn {
         let i = path[t - 1] as usize;
-        path[t] = argmax((0..k).map(|j| log_a[(i, j)] + v[(t, j)])) as u32;
+        let la_i = &log_a_row[i * k..(i + 1) * k];
+        let v_t = &v[t * k..(t + 1) * k];
+        let mut bj = 0usize;
+        let mut bv = f64::NEG_INFINITY;
+        for j in 0..k {
+            let c = la_i[j] + v_t[j];
+            if j == 0 || c > bv {
+                bv = c;
+                bj = j;
+            }
+        }
+        path[t] = bj as u32;
     }
     Ok((path, best))
 }
@@ -59,8 +111,12 @@ pub(crate) fn viterbi_path(
 impl Hmm {
     pub fn viterbi(&self, seq: &Sequence, clamp: Option<&Clamp>) -> Result<(Vec<u32>, f64)> {
         self.check(seq, clamp, 0)?;
-        let lb = self.emission_logs(seq, clamp);
-        viterbi_path(&self.log_start(), &self.log_transition(), &lb).map_err(|t| impossible(0, t))
+        let tables = self.tables();
+        let prepared = PreparedEmissions::new(&self.emissions);
+        let mut lb_rm = Vec::new();
+        compute_emission_logs_rm(&prepared, seq, clamp, &mut lb_rm);
+        viterbi_path_rm(&tables.lpi, &tables.lat_row, &lb_rm, seq.t, tables.k)
+            .map_err(|t| impossible(0, t))
     }
 
     pub fn decode(
@@ -72,17 +128,24 @@ impl Hmm {
         match decoder {
             Decoder::Viterbi => Ok(self.viterbi(seq, clamp)?.0),
             Decoder::Map => {
-                let g = self.posterior(seq, clamp, Implementation::Log)?.gamma;
-                Ok((0..g.nrows())
-                    .map(|t| argmax(g.row(t).iter().copied()) as u32)
-                    .collect())
+                self.check(seq, clamp, 0)?;
+                let tables = self.tables();
+                let prepared = PreparedEmissions::new(&self.emissions);
+                let mut lb_rm = Vec::new();
+                compute_emission_logs_rm(&prepared, seq, clamp, &mut lb_rm);
+                map_decode_rm(&tables, &lb_rm, seq.t, 0)
             }
             Decoder::PosteriorViterbi => {
-                let g = self.posterior(seq, clamp, Implementation::Log)?.gamma;
+                self.check(seq, clamp, 0)?;
+                let tables = self.tables();
+                let prepared = PreparedEmissions::new(&self.emissions);
+                let mut lb_rm = Vec::new();
+                compute_emission_logs_rm(&prepared, seq, clamp, &mut lb_rm);
+                let scores_rm = log_gamma_rm(&tables, &lb_rm, seq.t, 0)?;
                 let zero_or_dead = |p: f64| if p > 0.0 { 0.0 } else { f64::NEG_INFINITY };
                 let start: Vec<f64> = self.start.iter().map(|&p| zero_or_dead(p)).collect();
-                let a = self.transition.map(zero_or_dead);
-                viterbi_path(&start, &a, &g.map(f64::ln))
+                let a_row: Vec<f64> = tables.a_row.iter().map(|&p| zero_or_dead(p)).collect();
+                viterbi_path_rm(&start, &a_row, &scores_rm, seq.t, tables.k)
                     .map(|r| r.0)
                     .map_err(|t| impossible(0, t))
             }

@@ -3,14 +3,14 @@ use serde::{Deserialize, Serialize};
 use transiograms_core::error::check_non_negative;
 use transiograms_core::matrix::normalise_rows;
 use transiograms_core::numerics::argmax;
-use transiograms_core::rng::tag;
+use transiograms_core::rng::{RowCdf, tag};
 use transiograms_core::{Mat, Result, Stream, invalid, memory};
-use transiograms_hmm::emission::check_simplex;
+use transiograms_hmm::emission::{PreparedEmissions, PreparedSampler, check_simplex};
 use transiograms_hmm::model::{simplex_dof, validate_emissions};
 use transiograms_hmm::{Clamp, Emission, Family, Hmm, Params, Priors, Sequence};
 
 use crate::duration::{Duration, DurationDist, DurationFamily};
-use crate::forward_backward::log_b;
+use crate::forward_backward::check_sequence_and_memory;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Hsmm {
@@ -23,13 +23,22 @@ pub struct Hsmm {
     pub max_duration: Vec<usize>,
 }
 
-/// Log-space model tables shared by forward-backward, Viterbi and sampling.
+/// Precomputed linear- and log-space model tables shared by forward-backward, Viterbi and sampling.
 #[derive(Clone, Debug)]
 pub(crate) struct Tables {
     pub k: usize,
+    pub pi: Vec<f64>,
+    /// Row-major `k x k`, 0 on diagonal.
+    pub p_row: Vec<f64>,
+    /// Column-major `k x k`, 0 on diagonal.
+    pub p_col: Vec<f64>,
+    pub d: Vec<Vec<f64>>,
+    pub dd: Vec<Vec<f64>>,
     pub log_pi: Vec<f64>,
-    /// `-inf` on the diagonal.
+    /// `-inf` on the diagonal (column-major `k x k`).
     pub log_p: Mat,
+    /// `-inf` on the diagonal (row-major `k x k`).
+    pub log_p_row: Vec<f64>,
     pub log_d: Vec<Vec<f64>>,
     pub log_dd: Vec<Vec<f64>>,
 }
@@ -42,32 +51,100 @@ impl Tables {
         max_duration: &[usize],
     ) -> Self {
         let k = start.len();
-        let log_p = Mat::from_fn(k, k, |i, j| {
-            if i == j {
-                f64::NEG_INFINITY
-            } else {
-                transition[(i, j)].ln()
+        let mut p_row = vec![0.0; k * k];
+        let mut p_col = vec![0.0; k * k];
+        let mut log_p = Mat::from_element(k, k, f64::NEG_INFINITY);
+        let mut log_p_row = vec![f64::NEG_INFINITY; k * k];
+        let log_p_data = log_p.as_mut_slice();
+        for j in 0..k {
+            for i in 0..k {
+                if i != j {
+                    let p = transition[(i, j)];
+                    let lp = p.ln();
+                    p_row[i * k + j] = p;
+                    p_col[j * k + i] = p;
+                    log_p_data[j * k + i] = lp;
+                    log_p_row[i * k + j] = lp;
+                }
             }
-        });
+        }
+        let mut log_d = Vec::with_capacity(k);
+        let mut log_dd = Vec::with_capacity(k);
+        let mut d = Vec::with_capacity(k);
+        let mut dd = Vec::with_capacity(k);
+        for (l, &m) in laws.iter().zip(max_duration) {
+            let (ld, ldd) = l.log_pmf_and_survivor(m);
+            d.push(ld.iter().map(|v| v.exp()).collect());
+            dd.push(ldd.iter().map(|v| v.exp()).collect());
+            log_d.push(ld);
+            log_dd.push(ldd);
+        }
         Tables {
             k,
+            pi: start.to_vec(),
+            p_row,
+            p_col,
+            d,
+            dd,
             log_pi: start.iter().map(|p| p.ln()).collect(),
             log_p,
-            log_d: laws
-                .iter()
-                .zip(max_duration)
-                .map(|(l, &m)| l.log_pmf(m))
-                .collect(),
-            log_dd: laws
-                .iter()
-                .zip(max_duration)
-                .map(|(l, &m)| l.log_survivor(m))
-                .collect(),
+            log_p_row,
+            log_d,
+            log_dd,
         }
     }
 
+    #[inline]
     pub fn m(&self, j: usize) -> usize {
         self.log_d[j].len()
+    }
+}
+
+/// Precomputed 1D cumulative distribution matching [`Duration::draw`] bit for bit.
+struct DurationCdf {
+    cdf: Vec<f64>,
+    total: f64,
+    last_pos: usize,
+}
+
+impl DurationCdf {
+    fn from_pmf(pmf: &[f64]) -> Self {
+        let mut cdf = Vec::with_capacity(pmf.len());
+        let mut total = 0.0;
+        let mut cumulative = 0.0;
+        let mut last_pos = 0;
+        for (i, &w) in pmf.iter().enumerate() {
+            total += w;
+            if w > 0.0 {
+                cumulative += w;
+                last_pos = i;
+            }
+            cdf.push(cumulative);
+        }
+        Self {
+            cdf,
+            total,
+            last_pos,
+        }
+    }
+
+    #[inline]
+    fn draw(&self, stream: &mut Stream) -> usize {
+        let target = stream.uniform() * self.total;
+        let idx = if self.cdf.len() <= 16 {
+            let mut found = self.last_pos;
+            for (i, &c) in self.cdf.iter().enumerate() {
+                if c > target {
+                    found = i;
+                    break;
+                }
+            }
+            found
+        } else {
+            let p = self.cdf.partition_point(|&c| c <= target);
+            if p < self.cdf.len() { p } else { self.last_pos }
+        };
+        idx + 1
     }
 }
 
@@ -203,6 +280,29 @@ impl Hsmm {
         max_duration: &[usize],
         stream: &mut Stream,
     ) -> Result<Self> {
+        Self::initialize_of(
+            k,
+            family,
+            duration,
+            data,
+            clamps,
+            priors,
+            max_duration,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn initialize_of<S: AsRef<Sequence>, C: AsRef<Clamp>>(
+        k: usize,
+        family: &Family,
+        duration: DurationFamily,
+        data: &[S],
+        clamps: Option<&[C]>,
+        priors: &Priors,
+        max_duration: &[usize],
+        stream: &mut Stream,
+    ) -> Result<Self> {
         if max_duration.len() != k {
             return invalid(format!(
                 "give {k} max_duration values, not {}",
@@ -213,15 +313,20 @@ impl Hsmm {
         if clamps.is_some_and(|c| c.len() != data.len()) {
             return invalid("give one clamp per sequence");
         }
-        let hmm = Hmm::initialize(k, family, data, clamps, priors, stream)?;
+        let hmm = Hmm::initialize_of(k, family, data, clamps, priors, stream)?;
+        let prepared = PreparedEmissions::new(&hmm.emissions);
         let mut complete: Vec<Vec<f64>> = max_duration.iter().map(|&m| vec![0.0; m]).collect();
         let mut censored = complete.clone();
         let mut trans = Mat::from_fn(k, k, |i, j| if i == j { 0.0 } else { 1.0 });
         let mut first = vec![1.0; k];
+        let mut lb_rm = Vec::new();
         for (n, seq) in data.iter().enumerate() {
-            let lb = log_b(&hmm.emissions, seq, clamps.map(|c| &c[n]))?;
+            let seq = seq.as_ref();
+            let clamp = clamps.map(|c| c[n].as_ref());
+            check_sequence_and_memory(&hmm.emissions, seq, clamp)?;
+            prepared.fill_row_major(seq, clamp, &mut lb_rm);
             let labels: Vec<usize> = (0..seq.t)
-                .map(|t| argmax(lb.row(t).iter().copied()))
+                .map(|t| argmax(lb_rm[t * k..(t + 1) * k].iter().copied()))
                 .collect();
             if labels.is_empty() {
                 continue;
@@ -306,6 +411,14 @@ impl Hsmm {
         let tables = self.tables();
         let k = self.k();
         let d = self.emissions[0].dim();
+        let dur_cdfs: Vec<DurationCdf> = tables
+            .d
+            .iter()
+            .map(|pmf| DurationCdf::from_pmf(pmf))
+            .collect();
+        let trans_cdf = (k > 1).then(|| RowCdf::from_matrix(&self.transition));
+        let samplers: Vec<PreparedSampler> =
+            self.emissions.iter().map(PreparedSampler::new).collect();
         lengths
             .par_iter()
             .enumerate()
@@ -318,16 +431,18 @@ impl Hsmm {
                 }
                 let mut s = stream.categorical(&self.start);
                 loop {
-                    let u = Duration::draw(&tables.log_d[s], &mut stream);
+                    let u = dur_cdfs[s].draw(&mut stream);
                     for _ in 0..u.min(n - states.len()) {
                         states.push(s as u32);
-                        x.extend(self.emissions[s].sample(&mut stream));
+                        samplers[s].sample_into(&mut stream, &mut x);
                     }
                     if states.len() >= n {
                         break;
                     }
-                    if k > 1 {
-                        s = stream.categorical_row(&self.transition, s);
+                    if let Some(ref tc) = trans_cdf {
+                        s = tc
+                            .draw(s, &mut stream)
+                            .expect("transition row has positive mass");
                     }
                 }
                 (states, Sequence { t: n, d, x })

@@ -77,10 +77,16 @@ impl Model {
         }
     }
 
-    fn entropy(&self, seq: &Sequence) -> Result<f64> {
+    fn score_and_entropy(&self, seq: &Sequence) -> Result<(f64, f64)> {
         match self {
-            Model::Hsmm(m) => Ok(m.posterior(seq, None)?.entropy),
-            Model::Hmm(m) => Ok(m.posterior(seq, None, Implementation::Log)?.entropy),
+            Model::Hsmm(m) => {
+                let p = m.posterior(seq, None)?;
+                Ok((p.log_likelihood, p.entropy))
+            }
+            Model::Hmm(m) => {
+                let p = m.posterior(seq, None, Implementation::Log)?;
+                Ok((p.log_likelihood, p.entropy))
+            }
         }
     }
 
@@ -93,10 +99,10 @@ impl Model {
 }
 
 /// Restart `r` uses `Stream::new(spec.fit.seed, keys ++ [r])`.
-fn fit_one(
+fn fit_one<S: AsRef<Sequence> + Sync, C: AsRef<Clamp> + Sync>(
     k: usize,
-    data: &[Sequence],
-    clamps: Option<&[Clamp]>,
+    data: &[S],
+    clamps: Option<&[C]>,
     spec: &SelectionSpec,
     max_duration: usize,
     keys: &[u64],
@@ -127,8 +133,15 @@ fn fit_one(
             Ok(Model::Hsmm(m))
         }
         ModelKind::Hmm => {
-            let (m, _) =
-                Hmm::fit_restarts_with_keys(None, k, &spec.family, data, clamps, &spec.fit, keys)?;
+            let (m, _) = Hmm::fit_restarts_with_keys_of(
+                None,
+                k,
+                &spec.family,
+                data,
+                clamps,
+                &spec.fit,
+                keys,
+            )?;
             Ok(Model::Hmm(m))
         }
     }
@@ -187,8 +200,9 @@ pub fn select_states(
                     let mut lnl = 0.0;
                     let mut ent = 0.0;
                     for seq in data {
-                        lnl += model.score(seq)?;
-                        ent += model.entropy(seq)?;
+                        let (ll, e) = model.score_and_entropy(seq)?;
+                        lnl += ll;
+                        ent += e;
                     }
                     Ok((lnl, ent, model.n_params(spec.fit.params)))
                 }
@@ -201,9 +215,9 @@ pub fn select_states(
                     if train_idx.is_empty() {
                         return invalid(format!("fold {f} leaves no sequence to train on"));
                     }
-                    let train: Vec<Sequence> = train_idx.iter().map(|&h| data[h].clone()).collect();
-                    let train_clamps: Option<Vec<Clamp>> =
-                        clamps.map(|c| train_idx.iter().map(|&h| c[h].clone()).collect());
+                    let train: Vec<&Sequence> = train_idx.iter().map(|&h| &data[h]).collect();
+                    let train_clamps: Option<Vec<&Clamp>> =
+                        clamps.map(|c| train_idx.iter().map(|&h| &c[h]).collect());
                     let model = fit_one(
                         k,
                         &train,

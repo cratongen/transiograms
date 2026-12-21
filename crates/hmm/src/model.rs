@@ -1,13 +1,15 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use transiograms_core::error::check_non_negative;
-use transiograms_core::rng::tag;
+use transiograms_core::rng::{RowCdf, tag};
 use transiograms_core::{Mat, Result, Stream, invalid, memory};
 
 /// Upper bound on the `t x K` f64 matrices one forward-backward or Viterbi pass holds at once.
 const PASS_MATRICES: usize = 6;
 
-use crate::emission::{CovarianceType, Emission, Gaussian, check_simplex, chol_logdet};
+use crate::emission::{
+    CovarianceType, Emission, Gaussian, PreparedSampler, check_simplex, chol_logdet,
+};
 use crate::sequence::{Clamp, Sequence, check_sequence};
 
 /// Letters: s start, t transition, e emissions, d durations (HSMM only).
@@ -207,6 +209,9 @@ impl Hmm {
     /// Stream `(seed, [SAMPLE, i])` for sequence `i`.
     pub fn sample(&self, lengths: &[usize], seed: u64) -> Vec<(Vec<u32>, Sequence)> {
         let d = self.emissions[0].dim();
+        let trans_cdf = RowCdf::from_matrix(&self.transition);
+        let samplers: Vec<PreparedSampler> =
+            self.emissions.iter().map(PreparedSampler::new).collect();
         lengths
             .par_iter()
             .enumerate()
@@ -219,10 +224,12 @@ impl Hmm {
                     s = if t == 0 {
                         stream.categorical(&self.start)
                     } else {
-                        stream.categorical_row(&self.transition, s)
+                        trans_cdf
+                            .draw(s, &mut stream)
+                            .expect("transition row has positive mass")
                     };
                     states.push(s as u32);
-                    x.extend(self.emissions[s].sample(&mut stream));
+                    samplers[s].sample_into(&mut stream, &mut x);
                 }
                 (states, Sequence { t: n, d, x })
             })
@@ -338,12 +345,19 @@ fn cov_kernel(g: &Gaussian, eps: f64, v: &[f64]) -> f64 {
 }
 
 /// Steps with at least one observed channel, over all sequences.
-pub fn n_observed(data: &[Sequence]) -> usize {
+#[doc(hidden)]
+pub fn n_observed_of<S: AsRef<Sequence>>(data: &[S]) -> usize {
     data.iter()
         .map(|s| {
+            let s = s.as_ref();
             (0..s.t)
                 .filter(|&t| s.row(t).iter().any(|v| !v.is_nan()))
                 .count()
         })
         .sum()
+}
+
+/// Steps with at least one observed channel, over all sequences.
+pub fn n_observed(data: &[Sequence]) -> usize {
+    n_observed_of(data)
 }
