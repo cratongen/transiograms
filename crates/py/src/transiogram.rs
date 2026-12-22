@@ -10,9 +10,10 @@ use transiograms_transiogram::{
 };
 
 use crate::args::{
-    categories_k, codes, direction, flat_list, floats, hole_indices, lags3, mat, mat2, mat3,
-    opt_floats, opt_map, opt_mat, parse_enum, resolve_points, scalar_or_floats, sequence_set,
-    to_rust, try_stack_mats, vec1,
+    array_1d_len_hint, array_2d_cols_len_hint, categories_k, check_stack_mats_memory, codes,
+    direction, flat_list, floats, hole_indices, lags3, mat, mat2, mat3, opt_floats, opt_map,
+    opt_mat, parse_enum, resolve_points, scalar_or_floats, sequence_set, to_rust,
+    try_stack_mats_flat, vec1,
 };
 use crate::chain::{PyMarkovChain, background_index};
 use crate::core::{json, unjson};
@@ -361,6 +362,13 @@ fn finite_lags(h: &[f64]) -> PyResult<()> {
     }
 }
 
+fn finite_lags3(h: &[[f64; 3]]) -> PyResult<()> {
+    match h.iter().flat_map(|v| v.iter()).find(|v| !v.is_finite()) {
+        Some(v) => Err(invalid(format!("lags must be finite, got {v}"))),
+        None => Ok(()),
+    }
+}
+
 /// One-directional transiogram model: a continuous-lag Markov chain (``markov``) or one
 /// analytical curve per entry (``entrywise``, Li 2007).
 ///
@@ -604,15 +612,23 @@ py_class_impl! {
             py: Python<'py>,
             h: &Bound<'py, PyAny>,
         ) -> PyResult<Bound<'py, PyAny>> {
+            let k = self.0.proportions().len();
+            if let Some(n) = array_1d_len_hint(h) {
+                let label = format!("{n} transition matrices of {k} x {k}");
+                check_stack_mats_memory(n, k, &label)?;
+            }
             let (hs, scalar) = scalar_or_floats(h, "h")?;
             finite_lags(&hs)?;
             if scalar {
                 return Ok(mat2(py, &self.0.transition(hs[0])).into_any());
             }
-            let k = self.0.proportions().len();
             let label = format!("{} transition matrices of {k} x {k}", hs.len());
-            Ok(try_stack_mats(py, hs.len(), k, &label, |i| Ok(self.0.transition(hs[i])))?
-                .into_any())
+            let model = &self.0;
+            Ok(try_stack_mats_flat(py, hs.len(), k, &label, |out| {
+                model.transition_batch_into(&hs, out);
+                Ok(())
+            })?
+            .into_any())
         }
 
         /// Fit-quality report against an experimental transiogram: experimental minus model ``t_ij``
@@ -851,14 +867,23 @@ py_class_impl! {
             py: Python<'py>,
             lags: &Bound<'py, PyAny>,
         ) -> PyResult<Bound<'py, PyAny>> {
+            let k = self.0.k();
+            if let Some(n) = array_2d_cols_len_hint(lags, 3) {
+                let label = format!("{n} transition matrices of {k} x {k}");
+                check_stack_mats_memory(n, k, &label)?;
+            }
             let (h, single) = lags3(lags, "lags")?;
-            finite_lags(&h.concat())?;
+            finite_lags3(&h)?;
             if single {
                 return Ok(mat2(py, &self.0.transition(h[0])).into_any());
             }
-            let k = self.0.k();
             let label = format!("{} transition matrices of {k} x {k}", h.len());
-            Ok(try_stack_mats(py, h.len(), k, &label, |i| Ok(self.0.transition(h[i])))?.into_any())
+            let model = &self.0;
+            Ok(try_stack_mats_flat(py, h.len(), k, &label, |out| {
+                let prepared = model.prepare()?;
+                prepared.transition_batch_into(&h, out)
+            })?
+            .into_any())
         }
 
         /// Generator interpolated along a non-zero lag vector.
@@ -902,11 +927,15 @@ py_class_impl! {
             lags: &Bound<'py, PyAny>,
         ) -> PyResult<Bound<'py, PyAny>> {
             let (h, single) = lags3(lags, "lags")?;
-            finite_lags(&h.concat())?;
-            let c: Vec<f64> = py.detach(|| h.iter().map(|&h| self.0.closeness(h)).collect());
+            finite_lags3(&h)?;
             if single {
-                return Ok(pyo3::types::PyFloat::new(py, c[0]).into_any());
+                let c = self.0.closeness(h[0]);
+                return Ok(pyo3::types::PyFloat::new(py, c).into_any());
             }
+            let model = &self.0;
+            let c = py
+                .detach(|| model.prepare()?.closeness_batch(&h))
+                .map_err(to_rust)?;
             Ok(vec1(py, c).into_any())
         }
 

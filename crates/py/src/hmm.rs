@@ -1,12 +1,17 @@
 //! Emission distributions, `HiddenMarkovModel`, and the sequence-model plumbing shared with the
 //! HSMM binding (input parsing, clamps, outputs in input row order).
 
-use numpy::{PyArray1, PyArray2, PyArrayMethods};
+use std::collections::HashMap;
+
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use transiograms_core::nalgebra::Cholesky;
+use transiograms_core::numerics::logsumexp_no_nan;
 use transiograms_core::rng::tag;
+use transiograms_core::special::ln_gamma;
 use transiograms_core::{Direction, Error, Mat, Result as VResult, Stream};
 use transiograms_hmm::{
     Categorical, Clamp, CovarianceType, Decoder, Emission, Family, FitOptions, Gaussian,
@@ -14,8 +19,9 @@ use transiograms_hmm::{
 };
 
 use crate::args::{
-    RowMap, column, direction, flat_list, floats, is_scalar, mat, mat2, matrix, opt_floats,
-    opt_map, opt_mat, parse_enum, scalar_or_floats, sequences, to_rust, vec1, vec1_i64,
+    RowMap, column, direction, floats, is_scalar, mat, mat2, matrix, opt_floats, opt_map, opt_mat,
+    parse_enum, reverse_rows_in_place, scalar_or_floats, sequences_with_proto, to_rust, vec1,
+    vec1_i64,
 };
 use crate::core::{json, unjson};
 use crate::{convergence, invalid};
@@ -103,8 +109,487 @@ fn checked(e: Emission) -> PyResult<Emission> {
     Ok(e)
 }
 
+const LN_2PI: f64 = 1.837_877_066_409_345_5;
+
+#[derive(Clone, Copy)]
+enum EmissionRef<'a> {
+    Categorical(&'a Categorical),
+    Gaussian(&'a Gaussian),
+    Poisson(&'a Poisson),
+    Mixture(&'a GaussianMixture),
+}
+
+impl EmissionRef<'_> {
+    fn dim(self) -> usize {
+        match self {
+            EmissionRef::Categorical(_) => 1,
+            EmissionRef::Gaussian(g) => g.mean.len(),
+            EmissionRef::Poisson(p) => p.rate.len(),
+            EmissionRef::Mixture(m) => m.components.first().map_or(0, |g| g.mean.len()),
+        }
+    }
+}
+
+struct FullChol {
+    d: usize,
+    l_rm: Vec<f64>,
+    inv_diag: Vec<f64>,
+    full_const: f64,
+}
+
+impl FullChol {
+    fn from_mat(s: &Mat) -> Option<Self> {
+        let d = s.nrows();
+        let l = Cholesky::new(s.clone())?.unpack();
+        let mut l_rm = vec![0.0; d * d];
+        let mut inv_diag = Vec::with_capacity(d);
+        let mut logdet_half = 0.0;
+        for i in 0..d {
+            let diag = l[(i, i)];
+            inv_diag.push(1.0 / diag);
+            logdet_half += diag.ln();
+            let row = &mut l_rm[i * d..i * d + i];
+            for (j, slot) in row.iter_mut().enumerate() {
+                *slot = l[(i, j)];
+            }
+        }
+        let full_const = -0.5 * (d as f64 * LN_2PI + 2.0 * logdet_half);
+        Some(Self {
+            d,
+            l_rm,
+            inv_diag,
+            full_const,
+        })
+    }
+
+    #[inline]
+    fn eval_complete(&self, x: &[f64], mean: &[f64], scratch_z: &mut Vec<f64>) -> f64 {
+        let d = self.d;
+        if d <= 16 {
+            let mut z = [0.0f64; 16];
+            let mut q = 0.0;
+            for i in 0..d {
+                let row_l = &self.l_rm[i * d..i * d + i];
+                let mut s = x[i] - mean[i];
+                for j in 0..i {
+                    s = (-row_l[j]).mul_add(z[j], s);
+                }
+                let zi = s * self.inv_diag[i];
+                z[i] = zi;
+                q = zi.mul_add(zi, q);
+            }
+            self.full_const - 0.5 * q
+        } else {
+            if scratch_z.len() < d {
+                scratch_z.resize(d, 0.0);
+            }
+            let z = &mut scratch_z[..d];
+            let mut q = 0.0;
+            for i in 0..d {
+                let row_l = &self.l_rm[i * d..i * d + i];
+                let mut s = x[i] - mean[i];
+                for j in 0..i {
+                    s = (-row_l[j]).mul_add(z[j], s);
+                }
+                let zi = s * self.inv_diag[i];
+                z[i] = zi;
+                q = zi.mul_add(zi, q);
+            }
+            self.full_const - 0.5 * q
+        }
+    }
+
+    #[inline]
+    fn eval_mask(&self, x: &[f64], mean: &[f64], mut mask: u64, scratch_z: &mut Vec<f64>) -> f64 {
+        let m = self.d;
+        if m <= 16 {
+            let mut z = [0.0f64; 16];
+            let mut q = 0.0;
+            for i in 0..m {
+                let c = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let row_l = &self.l_rm[i * m..i * m + i];
+                let mut s = x[c] - mean[c];
+                for j in 0..i {
+                    s = (-row_l[j]).mul_add(z[j], s);
+                }
+                let zi = s * self.inv_diag[i];
+                z[i] = zi;
+                q = zi.mul_add(zi, q);
+            }
+            self.full_const - 0.5 * q
+        } else {
+            if scratch_z.len() < m {
+                scratch_z.resize(m, 0.0);
+            }
+            let z = &mut scratch_z[..m];
+            let mut q = 0.0;
+            for i in 0..m {
+                let c = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let row_l = &self.l_rm[i * m..i * m + i];
+                let mut s = x[c] - mean[c];
+                for j in 0..i {
+                    s = (-row_l[j]).mul_add(z[j], s);
+                }
+                let zi = s * self.inv_diag[i];
+                z[i] = zi;
+                q = zi.mul_add(zi, q);
+            }
+            self.full_const - 0.5 * q
+        }
+    }
+
+    #[inline]
+    fn eval_indices(
+        &self,
+        x: &[f64],
+        mean: &[f64],
+        obs: &[usize],
+        scratch_z: &mut Vec<f64>,
+    ) -> f64 {
+        let m = self.d;
+        if scratch_z.len() < m {
+            scratch_z.resize(m, 0.0);
+        }
+        let z = &mut scratch_z[..m];
+        let mut q = 0.0;
+        for (i, &c) in obs.iter().enumerate() {
+            let row_l = &self.l_rm[i * m..i * m + i];
+            let mut s = x[c] - mean[c];
+            for j in 0..i {
+                s = (-row_l[j]).mul_add(z[j], s);
+            }
+            let zi = s * self.inv_diag[i];
+            z[i] = zi;
+            q = zi.mul_add(zi, q);
+        }
+        self.full_const - 0.5 * q
+    }
+}
+
+#[derive(Default)]
+struct GaussScratch {
+    z: Vec<f64>,
+    by_mask: HashMap<u64, Option<FullChol>>,
+    by_vec: HashMap<Vec<usize>, Option<FullChol>>,
+}
+
+enum PreparedGaussRef<'a> {
+    Spherical {
+        mean: &'a [f64],
+        inv_var: f64,
+        half_const: f64,
+        valid: bool,
+    },
+    Diag {
+        mean: &'a [f64],
+        inv_var: Vec<f64>,
+        half_const: Vec<f64>,
+        total_half_const: f64,
+        all_valid: bool,
+    },
+    Full {
+        mean: &'a [f64],
+        cov: &'a Mat,
+        full: Option<FullChol>,
+    },
+}
+
+impl<'a> PreparedGaussRef<'a> {
+    fn new(g: &'a Gaussian) -> Self {
+        let d = g.mean.len();
+        match g.covariance_type {
+            CovarianceType::Spherical => {
+                let var = if d > 0 { g.covariance[(0, 0)] } else { 0.0 };
+                let valid = var > 0.0 && var.is_finite();
+                PreparedGaussRef::Spherical {
+                    mean: &g.mean,
+                    inv_var: if valid { 1.0 / var } else { 0.0 },
+                    half_const: if valid {
+                        -0.5 * (LN_2PI + var.ln())
+                    } else {
+                        f64::NEG_INFINITY
+                    },
+                    valid,
+                }
+            }
+            CovarianceType::Diag => {
+                let mut inv_var = Vec::with_capacity(d);
+                let mut half_const = Vec::with_capacity(d);
+                let mut total_half_const = 0.0;
+                let mut all_valid = true;
+                for c in 0..d {
+                    let v = g.covariance[(c, c)];
+                    if v > 0.0 && v.is_finite() {
+                        let hc = -0.5 * (LN_2PI + v.ln());
+                        inv_var.push(1.0 / v);
+                        half_const.push(hc);
+                        total_half_const += hc;
+                    } else {
+                        all_valid = false;
+                        inv_var.push(f64::NAN);
+                        half_const.push(f64::NEG_INFINITY);
+                    }
+                }
+                PreparedGaussRef::Diag {
+                    mean: &g.mean,
+                    inv_var,
+                    half_const,
+                    total_half_const,
+                    all_valid,
+                }
+            }
+            CovarianceType::Full => PreparedGaussRef::Full {
+                mean: &g.mean,
+                cov: &g.covariance,
+                full: FullChol::from_mat(&g.covariance),
+            },
+        }
+    }
+
+    #[inline]
+    fn log_density(&self, x: &[f64], scratch: &mut GaussScratch) -> f64 {
+        match self {
+            PreparedGaussRef::Spherical {
+                mean,
+                inv_var,
+                half_const,
+                valid,
+            } => {
+                let mut q = 0.0;
+                let mut n_obs = 0usize;
+                for (&xc, &mc) in x.iter().zip(mean.iter()) {
+                    if !xc.is_nan() {
+                        let diff = xc - mc;
+                        q = diff.mul_add(diff, q);
+                        n_obs += 1;
+                    }
+                }
+                if n_obs == 0 {
+                    0.0
+                } else if !*valid {
+                    f64::NEG_INFINITY
+                } else {
+                    (n_obs as f64) * *half_const - 0.5 * *inv_var * q
+                }
+            }
+            PreparedGaussRef::Diag {
+                mean,
+                inv_var,
+                half_const,
+                total_half_const,
+                all_valid,
+            } => {
+                if *all_valid && !x.iter().any(|v| v.is_nan()) {
+                    if mean.is_empty() {
+                        return 0.0;
+                    }
+                    let mut q = 0.0;
+                    for c in 0..mean.len() {
+                        let diff = x[c] - mean[c];
+                        q = (diff * diff).mul_add(inv_var[c], q);
+                    }
+                    return *total_half_const - 0.5 * q;
+                }
+                let mut q = 0.0;
+                let mut c_sum = 0.0;
+                let mut any = false;
+                for c in 0..mean.len() {
+                    let xc = x[c];
+                    if !xc.is_nan() {
+                        let iv = inv_var[c];
+                        if !iv.is_finite() {
+                            return f64::NEG_INFINITY;
+                        }
+                        let diff = xc - mean[c];
+                        q = (diff * diff).mul_add(iv, q);
+                        c_sum += half_const[c];
+                        any = true;
+                    }
+                }
+                if !any { 0.0 } else { c_sum - 0.5 * q }
+            }
+            PreparedGaussRef::Full { mean, cov, full } => {
+                let d = x.len();
+                if d <= 64 {
+                    let mut mask = 0u64;
+                    for (c, &xc) in x.iter().enumerate() {
+                        if !xc.is_nan() {
+                            mask |= 1u64 << c;
+                        }
+                    }
+                    if mask == 0 {
+                        return 0.0;
+                    }
+                    let full_mask = if d == 64 { u64::MAX } else { (1u64 << d) - 1 };
+                    if mask == full_mask {
+                        let Some(fc) = full.as_ref() else {
+                            return f64::NEG_INFINITY;
+                        };
+                        return fc.eval_complete(x, mean, &mut scratch.z);
+                    }
+                    scratch.by_mask.entry(mask).or_insert_with(|| {
+                        let mut obs = Vec::with_capacity(mask.count_ones() as usize);
+                        let mut m = mask;
+                        while m != 0 {
+                            let c = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            obs.push(c);
+                        }
+                        let sub = cov.select_rows(&obs).select_columns(&obs);
+                        FullChol::from_mat(&sub)
+                    });
+                    let Some(fc) = scratch.by_mask.get(&mask).and_then(|o| o.as_ref()) else {
+                        return f64::NEG_INFINITY;
+                    };
+                    fc.eval_mask(x, mean, mask, &mut scratch.z)
+                } else {
+                    let obs: Vec<usize> = (0..d).filter(|&c| !x[c].is_nan()).collect();
+                    if obs.is_empty() {
+                        return 0.0;
+                    }
+                    if obs.len() == d {
+                        let Some(fc) = full.as_ref() else {
+                            return f64::NEG_INFINITY;
+                        };
+                        return fc.eval_complete(x, mean, &mut scratch.z);
+                    }
+                    if !scratch.by_vec.contains_key(&obs) {
+                        let sub = cov.select_rows(&obs).select_columns(&obs);
+                        scratch.by_vec.insert(obs.clone(), FullChol::from_mat(&sub));
+                    }
+                    let Some(fc) = scratch.by_vec.get(&obs).and_then(|o| o.as_ref()) else {
+                        return f64::NEG_INFINITY;
+                    };
+                    fc.eval_indices(x, mean, &obs, &mut scratch.z)
+                }
+            }
+        }
+    }
+}
+
+enum PreparedGaussSamplerRef<'a> {
+    Diag { mean: &'a [f64], std: Vec<f64> },
+    Full { mean: &'a [f64], l_rm: Vec<f64> },
+}
+
+impl<'a> PreparedGaussSamplerRef<'a> {
+    fn new(g: &'a Gaussian) -> Self {
+        let d = g.mean.len();
+        let s = &g.covariance;
+        match g.covariance_type {
+            CovarianceType::Diag | CovarianceType::Spherical => PreparedGaussSamplerRef::Diag {
+                mean: &g.mean,
+                std: (0..d).map(|i| s[(i, i)].max(0.0).sqrt()).collect(),
+            },
+            CovarianceType::Full => {
+                let l = Cholesky::new(s.clone())
+                    .map(|c| c.unpack())
+                    .unwrap_or_else(|| {
+                        Mat::from_diagonal(&s.diagonal().map(|v| v.max(0.0).sqrt()))
+                    });
+                let mut l_rm = vec![0.0; d * d];
+                for i in 0..d {
+                    for j in 0..=i {
+                        l_rm[i * d + j] = l[(i, j)];
+                    }
+                }
+                PreparedGaussSamplerRef::Full {
+                    mean: &g.mean,
+                    l_rm,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn sample_into(&self, rng: &mut Stream, out: &mut Vec<f64>, z_buf: &mut Vec<f64>) {
+        match self {
+            PreparedGaussSamplerRef::Diag { mean, std } => {
+                for (&m, &sd) in mean.iter().zip(std.iter()) {
+                    out.push(m + sd * rng.normal());
+                }
+            }
+            PreparedGaussSamplerRef::Full { mean, l_rm } => {
+                let d = mean.len();
+                if d <= 16 {
+                    let mut z = [0.0f64; 16];
+                    for zi in z.iter_mut().take(d) {
+                        *zi = rng.normal();
+                    }
+                    for i in 0..d {
+                        let row = &l_rm[i * d..i * d + i + 1];
+                        let mut acc = 0.0;
+                        for j in 0..=i {
+                            acc += row[j] * z[j];
+                        }
+                        out.push(mean[i] + acc);
+                    }
+                } else {
+                    z_buf.clear();
+                    for _ in 0..d {
+                        z_buf.push(rng.normal());
+                    }
+                    for i in 0..d {
+                        let row = &l_rm[i * d..i * d + i + 1];
+                        let mut acc = 0.0;
+                        for j in 0..=i {
+                            acc += row[j] * z_buf[j];
+                        }
+                        out.push(mean[i] + acc);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn sample_poisson(lam: f64, rng: &mut Stream) -> f64 {
+    if lam <= 0.0 {
+        return 0.0;
+    }
+    if lam >= 10.0 {
+        let (slam, ln_lam) = (lam.sqrt(), lam.ln());
+        let b = 0.931 + 2.53 * slam;
+        let a = -0.059 + 0.02483 * b;
+        let inv_alpha = 1.1239 + 1.1328 / (b - 3.4);
+        let vr = 0.9277 - 3.6224 / (b - 2.0);
+        loop {
+            let u = rng.uniform() - 0.5;
+            let v = rng.uniform_open();
+            let us = 0.5 - u.abs();
+            let k = ((2.0 * a / us + b) * u + lam + 0.43).floor();
+            if us >= 0.07 && v <= vr {
+                return k;
+            }
+            if k < 0.0 || (us < 0.013 && v > us) {
+                continue;
+            }
+            if v.ln() + inv_alpha.ln() - (a / (us * us) + b).ln()
+                <= k * ln_lam - lam - ln_gamma(k + 1.0)
+            {
+                return k;
+            }
+        }
+    }
+    let u = rng.uniform();
+    let ln_lam = lam.ln();
+    let mut k = 0.0;
+    let mut cdf = (-lam).exp();
+    while cdf <= u {
+        k += 1.0;
+        let pmf = (k * ln_lam - lam - ln_gamma(k + 1.0)).exp();
+        if pmf == 0.0 && k > lam {
+            break;
+        }
+        cdf += pmf;
+    }
+    k
+}
+
 /// Observations of one distribution: `(n, d)` rows; categorical codes with -1 as NaN.
-fn observations(x: &Bound<PyAny>, e: &Emission) -> PyResult<(usize, Vec<f64>)> {
+fn observations(x: &Bound<PyAny>, e: EmissionRef<'_>) -> PyResult<(usize, Vec<f64>)> {
     let d = e.dim();
     let (n, dd, mut v) = matrix(x, "x")?;
     let (n, dd) = if dd == 1 && d > 1 && n == d {
@@ -115,7 +600,7 @@ fn observations(x: &Bound<PyAny>, e: &Emission) -> PyResult<(usize, Vec<f64>)> {
     if dd != d {
         return Err(invalid(format!("x must have {d} channels, found {dd}")));
     }
-    if matches!(e, Emission::Categorical(_)) {
+    if matches!(e, EmissionRef::Categorical(_)) {
         for x in &mut v {
             if *x == -1.0 {
                 *x = f64::NAN;
@@ -127,32 +612,137 @@ fn observations(x: &Bound<PyAny>, e: &Emission) -> PyResult<(usize, Vec<f64>)> {
 
 fn log_density<'py>(
     py: Python<'py>,
-    e: &Emission,
+    e: EmissionRef<'_>,
     x: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let (n, v) = observations(x, e)?;
     let d = e.dim();
-    Ok(vec1(
-        py,
-        (0..n)
-            .map(|i| e.log_density(&v[i * d..(i + 1) * d]))
-            .collect(),
-    ))
+    let out = py.detach(|| {
+        let mut out = Vec::with_capacity(n);
+        if n == 0 {
+            return out;
+        }
+        match e {
+            EmissionRef::Categorical(c) => {
+                let lp: Vec<f64> = c.probabilities.iter().map(|p| p.ln()).collect();
+                for &val in &v {
+                    let ld = if val.is_nan() {
+                        0.0
+                    } else if val >= 0.0 && val.fract() == 0.0 && (val as usize) < lp.len() {
+                        lp[val as usize]
+                    } else {
+                        f64::NEG_INFINITY
+                    };
+                    out.push(ld);
+                }
+            }
+            EmissionRef::Gaussian(g) => {
+                let prepared = PreparedGaussRef::new(g);
+                let mut scratch = GaussScratch::default();
+                for row in v.chunks_exact(d) {
+                    out.push(prepared.log_density(row, &mut scratch));
+                }
+            }
+            EmissionRef::Poisson(p) => {
+                let rate_floor: Vec<f64> = p.rate.iter().map(|&r| r.max(1e-300)).collect();
+                let ln_rate: Vec<f64> = rate_floor.iter().map(|&lam| lam.ln()).collect();
+                for row in v.chunks_exact(d) {
+                    let mut s = 0.0;
+                    for (c, &val) in row.iter().enumerate() {
+                        if val.is_nan() {
+                            continue;
+                        }
+                        if val < 0.0 || val.fract() != 0.0 {
+                            s = f64::NEG_INFINITY;
+                            break;
+                        }
+                        s += val.mul_add(ln_rate[c], -rate_floor[c]) - ln_gamma(val + 1.0);
+                    }
+                    out.push(s);
+                }
+            }
+            EmissionRef::Mixture(m) => {
+                let log_weights: Vec<f64> = m.weights.iter().map(|w| w.ln()).collect();
+                let components: Vec<PreparedGaussRef<'_>> =
+                    m.components.iter().map(PreparedGaussRef::new).collect();
+                let mut scratches: Vec<GaussScratch> = (0..components.len())
+                    .map(|_| GaussScratch::default())
+                    .collect();
+                let mut terms = Vec::with_capacity(components.len());
+                for row in v.chunks_exact(d) {
+                    if row.iter().all(|v| v.is_nan()) {
+                        out.push(0.0);
+                        continue;
+                    }
+                    terms.clear();
+                    for ((lw, comp), sc) in log_weights.iter().zip(&components).zip(&mut scratches)
+                    {
+                        terms.push(*lw + comp.log_density(row, sc));
+                    }
+                    out.push(logsumexp_no_nan(&terms));
+                }
+            }
+        }
+        out
+    });
+    Ok(vec1(py, out))
 }
 
-fn sample<'py>(py: Python<'py>, e: &Emission, n: usize, seed: u64) -> PyResult<Bound<'py, PyAny>> {
+fn sample<'py>(
+    py: Python<'py>,
+    e: EmissionRef<'_>,
+    n: usize,
+    seed: u64,
+) -> PyResult<Bound<'py, PyAny>> {
     let d = e.dim();
-    let categorical = matches!(e, Emission::Categorical(_));
+    let categorical = matches!(e, EmissionRef::Categorical(_));
     let need = (n as u64).checked_mul(d as u64 * 8 * (1 + categorical as u64));
     transiograms_core::memory::check(need.unwrap_or(u64::MAX), None, "samples").map_err(to_rust)?;
-    let mut s = Stream::new(seed, &[tag::SAMPLE, 0]);
-    let mut v: Vec<f64> = Vec::with_capacity(n * d);
-    for _ in 0..n {
-        v.extend(e.sample(&mut s));
+    if let EmissionRef::Categorical(c) = e {
+        let out = py.detach(|| {
+            let mut s = Stream::new(seed, &[tag::SAMPLE, 0]);
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                out.push(s.categorical(&c.probabilities) as i64);
+            }
+            out
+        });
+        return Ok(PyArray1::from_vec(py, out).into_any());
     }
-    if categorical {
-        return Ok(vec1_i64(py, v.iter().map(|&x| x as usize)).into_any());
-    }
+    let v = py.detach(|| {
+        let mut s = Stream::new(seed, &[tag::SAMPLE, 0]);
+        let mut v: Vec<f64> = Vec::with_capacity(n * d);
+        match e {
+            EmissionRef::Categorical(_) => unreachable!(),
+            EmissionRef::Gaussian(g) => {
+                let sampler = PreparedGaussSamplerRef::new(g);
+                let mut z_buf = Vec::new();
+                for _ in 0..n {
+                    sampler.sample_into(&mut s, &mut v, &mut z_buf);
+                }
+            }
+            EmissionRef::Poisson(p) => {
+                for _ in 0..n {
+                    for &lam in &p.rate {
+                        v.push(sample_poisson(lam, &mut s));
+                    }
+                }
+            }
+            EmissionRef::Mixture(m) => {
+                let samplers: Vec<PreparedGaussSamplerRef<'_>> = m
+                    .components
+                    .iter()
+                    .map(PreparedGaussSamplerRef::new)
+                    .collect();
+                let mut z_buf = Vec::new();
+                for _ in 0..n {
+                    let comp = s.categorical(&m.weights);
+                    samplers[comp].sample_into(&mut s, &mut v, &mut z_buf);
+                }
+            }
+        }
+        v
+    });
     Ok(vec1(py, v).reshape([n, d])?.into_any())
 }
 
@@ -189,7 +779,7 @@ macro_rules! emission_class {
                 py: Python<'py>,
                 x: &Bound<'py, PyAny>,
             ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-                log_density(py, &Emission::$variant(self.0.clone()), x)
+                log_density(py, EmissionRef::$variant(&self.0), x)
             }
 
             /// Seeded draws from this distribution.
@@ -213,7 +803,7 @@ macro_rules! emission_class {
             #[pyo3(signature = (n, *, seed=0))]
             fn sample<'py>(&self, py: Python<'py>, n: usize, seed: i128) -> PyResult<Bound<'py, PyAny>> {
                 let seed = crate::args::seed(seed)?;
-                sample(py, &Emission::$variant(self.0.clone()), n, seed)
+                sample(py, EmissionRef::$variant(&self.0), n, seed)
             }
 
             /// JSON text of this object; ``from_json`` reads it back.
@@ -863,7 +1453,8 @@ pub(crate) fn input<'py>(
     k: usize,
     categorical: bool,
 ) -> PyResult<Input> {
-    let (mut seqs, map) = sequences(sequences_, holes, data, direction, d_expected)?;
+    let (mut seqs, map, proto_cols) =
+        sequences_with_proto(sequences_, holes, data, direction, d_expected)?;
     if categorical {
         for s in &mut seqs {
             for x in &mut s.x {
@@ -875,15 +1466,6 @@ pub(crate) fn input<'py>(
     }
     let n = map.n_rows;
     let listed = map.list.is_some();
-    let proto_cols = if let Some(d_obj) = data.filter(|d| !d.is_none())
-        && crate::protocol::is_protocol(d_obj)?
-    {
-        Some(crate::protocol::table_columns_from_protocol(d_obj, None)?.0)
-    } else if crate::protocol::is_protocol(sequences_)? {
-        Some(crate::protocol::table_columns_from_protocol(sequences_, None)?.0)
-    } else {
-        None
-    };
     let effective_data = proto_cols.as_ref().map(|c| c.as_any()).or(data);
     let labels = opt_map(labels, |o| {
         floats(
@@ -909,6 +1491,19 @@ pub(crate) fn input<'py>(
     }
     let allowed = opt_map(allowed, |o| -> PyResult<Vec<bool>> {
         let a = per_row(&column(effective_data, o, "allowed")?, listed)?;
+        if let Ok(arr) = a.extract::<PyReadonlyArray2<bool>>() {
+            let view = arr.as_array();
+            let (r, c) = view.dim();
+            if (r, c) != (n, k) {
+                return Err(invalid(format!(
+                    "allowed must have shape ({n}, {k}), not [{r}, {c}]"
+                )));
+            }
+            return Ok(match arr.as_slice() {
+                Ok(s) => s.to_vec(),
+                Err(_) => view.iter().copied().collect(),
+            });
+        }
         let a = o
             .py()
             .import("numpy")?
@@ -919,7 +1514,11 @@ pub(crate) fn input<'py>(
                 "allowed must have shape ({n}, {k}), not {shape:?}"
             )));
         }
-        flat_list(&a, "bool")?.extract()
+        let arr: PyReadonlyArray2<bool> = a.extract()?;
+        Ok(match arr.as_slice() {
+            Ok(s) => s.to_vec(),
+            Err(_) => arr.as_array().iter().copied().collect(),
+        })
     })?;
     let clamps = (labels.is_some() || allowed.is_some()).then(|| {
         map.rows
@@ -943,21 +1542,13 @@ pub(crate) fn input<'py>(
     Ok(Input { seqs, map, clamps })
 }
 
-/// Per-step values (direction order, one Vec per sequence) back to input rows: one array, or a
-/// list of arrays when the input was a list.
-pub(crate) fn rows_out<'py, T: numpy::Element + Copy>(
+/// Wraps an already-scattered row-order flat buffer into one array or a list of arrays.
+fn flat_to_rows_out<'py, T: numpy::Element + Copy>(
     py: Python<'py>,
     map: &RowMap,
-    per_seq: &[Vec<T>],
+    out: Vec<T>,
     width: usize,
-    fill: T,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let mut out = vec![fill; map.n_rows * width];
-    for (rows, values) in map.rows.iter().zip(per_seq) {
-        for (t, &r) in rows.iter().enumerate() {
-            out[r * width..(r + 1) * width].copy_from_slice(&values[t * width..(t + 1) * width]);
-        }
-    }
     let shape = |n: usize| if width == 1 { vec![n] } else { vec![n, width] };
     match &map.list {
         None => Ok(PyArray1::from_vec(py, out)
@@ -1054,12 +1645,17 @@ pub(crate) fn predict_of<'py>(
     inp: &Input,
     algorithm: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let paths = py.detach(|| each(inp, |_, s, c| e.decode(s, c, algorithm)))?;
-    let paths: Vec<Vec<i64>> = paths
-        .into_iter()
-        .map(|p| p.into_iter().map(|s| s as i64).collect())
-        .collect();
-    rows_out(py, &inp.map, &paths, 1, -1i64)
+    let out = py.detach(|| -> PyResult<Vec<i64>> {
+        let paths = each(inp, |_, s, c| e.decode(s, c, algorithm))?;
+        let mut out = vec![-1i64; inp.map.n_rows];
+        for (rows, path) in inp.map.rows.iter().zip(&paths) {
+            for (&r, &v) in rows.iter().zip(path) {
+                out[r] = v as i64;
+            }
+        }
+        Ok(out)
+    })?;
+    flat_to_rows_out(py, &inp.map, out, 1)
 }
 
 pub(crate) fn proba_of<'py>(
@@ -1068,16 +1664,22 @@ pub(crate) fn proba_of<'py>(
     inp: &Input,
 ) -> PyResult<Bound<'py, PyAny>> {
     let k = e.k();
-    let g = py.detach(|| each(inp, |_, s, c| e.posterior(s, c)))?;
-    let flat: Vec<Vec<f64>> = g
-        .iter()
-        .map(|(g, _, _)| {
-            (0..g.nrows())
-                .flat_map(|t| (0..k).map(move |j| g[(t, j)]))
-                .collect()
-        })
-        .collect();
-    rows_out(py, &inp.map, &flat, k, f64::NAN)
+    let out = py.detach(|| -> PyResult<Vec<f64>> {
+        let gs = each(inp, |_, s, c| e.posterior(s, c))?;
+        let mut out = vec![f64::NAN; inp.map.n_rows * k];
+        for (rows, (g, _, _)) in inp.map.rows.iter().zip(&gs) {
+            let tn = g.nrows();
+            let col = g.as_slice();
+            for j in 0..k {
+                let col_j = &col[j * tn..(j + 1) * tn];
+                for (t, &r) in rows.iter().enumerate() {
+                    out[r * k + j] = col_j[t];
+                }
+            }
+        }
+        Ok(out)
+    })?;
+    flat_to_rows_out(py, &inp.map, out, k)
 }
 
 pub(crate) fn viterbi_of<'py>(
@@ -1085,16 +1687,22 @@ pub(crate) fn viterbi_of<'py>(
     e: &impl Engine,
     inp: &Input,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let res = py.detach(|| each(inp, |_, s, c| e.viterbi(s, c)))?;
-    let paths: Vec<Vec<i64>> = res
-        .iter()
-        .map(|(p, _)| p.iter().map(|&s| s as i64).collect())
-        .collect();
-    let lp: Vec<f64> = res.iter().map(|r| r.1).collect();
+    let (out, lp) = py.detach(|| -> PyResult<(Vec<i64>, Vec<f64>)> {
+        let res = each(inp, |_, s, c| e.viterbi(s, c))?;
+        let mut out = vec![-1i64; inp.map.n_rows];
+        let mut lp = Vec::with_capacity(res.len());
+        for (rows, (path, score)) in inp.map.rows.iter().zip(&res) {
+            for (&r, &v) in rows.iter().zip(path) {
+                out[r] = v as i64;
+            }
+            lp.push(*score);
+        }
+        Ok((out, lp))
+    })?;
     PyTuple::new(
         py,
         [
-            rows_out(py, &inp.map, &paths, 1, -1i64)?,
+            flat_to_rows_out(py, &inp.map, out, 1)?,
             vec1(py, lp).into_any(),
         ],
     )
@@ -1111,15 +1719,19 @@ pub(crate) fn sample_posterior_of<'py>(
     let need = (n as u64).checked_mul(rows as u64 * 8);
     transiograms_core::memory::check(need.unwrap_or(u64::MAX), None, "posterior samples")
         .map_err(to_rust)?;
-    let draws = py.detach(|| each(inp, |i, s, c| e.sample_posterior(s, c, n, seed, i as u64)))?;
-    let mut out = vec![-1i64; n * rows];
-    for (map_rows, paths) in inp.map.rows.iter().zip(&draws) {
-        for (d, path) in paths.iter().enumerate() {
-            for (t, &r) in map_rows.iter().enumerate() {
-                out[d * rows + r] = path[t] as i64;
+    let out = py.detach(|| -> PyResult<Vec<i64>> {
+        let draws = each(inp, |i, s, c| e.sample_posterior(s, c, n, seed, i as u64))?;
+        let mut out = vec![-1i64; n * rows];
+        for (map_rows, paths) in inp.map.rows.iter().zip(&draws) {
+            for (d, path) in paths.iter().enumerate() {
+                let dst = &mut out[d * rows..(d + 1) * rows];
+                for (&r, &v) in map_rows.iter().zip(path) {
+                    dst[r] = v as i64;
+                }
             }
         }
-    }
+        Ok(out)
+    })?;
     Ok(PyArray1::from_vec(py, out).reshape([n, rows])?.into_any())
 }
 
@@ -1140,14 +1752,20 @@ pub(crate) fn sample_of<'py>(
     let total: u64 = lengths.iter().map(|&l| l as u64).sum();
     transiograms_core::memory::check(total.saturating_mul(8 * (d as u64 + 1)), None, "samples")
         .map_err(to_rust)?;
-    let out = py.detach(|| e.sample(&lengths, seed));
-    let categorical = matches!(e.emissions()[0], Emission::Categorical(_));
-    let (mut states, mut obs) = (Vec::new(), Vec::new());
-    for (mut s, mut x) in out {
+    let out = py.detach(|| {
+        let mut out = e.sample(&lengths, seed);
         if direction == Direction::Up {
-            s.reverse();
-            x.x = x.x.chunks(d.max(1)).rev().flatten().copied().collect();
+            for (s, x) in &mut out {
+                s.reverse();
+                reverse_rows_in_place(&mut x.x, d);
+            }
         }
+        out
+    });
+    let categorical = matches!(e.emissions()[0], Emission::Categorical(_));
+    let mut states = Vec::with_capacity(out.len());
+    let mut obs = Vec::with_capacity(out.len());
+    for (s, x) in out {
         states.push(vec1_i64(py, s.into_iter().map(|v| v as usize)).into_any());
         obs.push(if categorical {
             vec1_i64(py, x.x.iter().map(|&v| v as usize)).into_any()
@@ -1182,6 +1800,58 @@ pub(crate) fn set_pseudocount(emissions: &mut [Emission], pseudocount: f64) {
             c.pseudocount = pseudocount;
         }
     }
+}
+
+/// Lightweight valid placeholder emissions carrying `pseudocount`, used when `init_params`
+/// re-initialises emissions inside `fit_restarts` so we avoid running `initialize()` twice.
+pub(crate) fn dummy_emissions(
+    k: usize,
+    family: &Family,
+    d: usize,
+    pseudocount: f64,
+) -> Vec<Emission> {
+    let template = match *family {
+        Family::Categorical { n_symbols } => Emission::Categorical(Categorical {
+            probabilities: if n_symbols == 0 {
+                vec![]
+            } else {
+                vec![1.0 / n_symbols as f64; n_symbols]
+            },
+            pseudocount,
+            frozen: false,
+        }),
+        Family::Gaussian { covariance_type } => Emission::Gaussian(Gaussian {
+            mean: vec![0.0; d],
+            covariance: Mat::identity(d, d),
+            covariance_type,
+            frozen: false,
+        }),
+        Family::Poisson => Emission::Poisson(Poisson {
+            rate: vec![1.0; d],
+            frozen: false,
+        }),
+        Family::Mixture {
+            n_mix,
+            covariance_type,
+        } => {
+            let comp = Gaussian {
+                mean: vec![0.0; d],
+                covariance: Mat::identity(d, d),
+                covariance_type,
+                frozen: false,
+            };
+            Emission::Mixture(GaussianMixture {
+                weights: if n_mix == 0 {
+                    vec![]
+                } else {
+                    vec![1.0 / n_mix as f64; n_mix]
+                },
+                components: vec![comp; n_mix],
+                frozen: false,
+            })
+        }
+    };
+    vec![template; k]
 }
 
 /// Generates the shared `input` helper and the shared `#[pymethods]` block for both
@@ -1917,29 +2587,60 @@ sequence_model_methods!(
                 slf.transition.clone(),
                 slf.emissions.clone(),
             );
+            let ip = opts.init_params;
+            let need_template_init = (!ip.start && start.is_none())
+                || (!ip.transition && transition.is_none())
+                || (!ip.emission && emissions.is_none());
             let (model, report) = py
                 .detach(|| -> VResult<_> {
                     let clamps = inp.clamps.as_deref();
-                    let mut stream = Stream::new(c.seed, &[tag::INIT, 0]);
-                    let mut m = Hmm::initialize(
-                        c.n_states,
-                        &family,
-                        &inp.seqs,
-                        clamps,
-                        &opts.priors,
-                        &mut stream,
-                    )?;
-                    match emissions {
-                        Some(e) => m.emissions = e,
-                        None => set_pseudocount(&mut m.emissions, c.pseudocount),
+                    if !need_template_init
+                        && start.is_none()
+                        && transition.is_none()
+                        && emissions.is_none()
+                        && !(matches!(family, Family::Categorical { .. }) && c.pseudocount != 0.0)
+                    {
+                        return Hmm::fit_restarts_with_keys(
+                            None,
+                            c.n_states,
+                            &family,
+                            &inp.seqs,
+                            clamps,
+                            &opts,
+                            &[tag::INIT],
+                        );
                     }
-                    if let Some(s) = start {
-                        m.start = s;
-                    }
-                    if let Some(t) = transition {
-                        m.transition = t;
-                    }
-                    let mut m = Hmm::new(m.start, m.transition, m.emissions)?;
+                    let mut m = if need_template_init {
+                        let mut stream = Stream::new(c.seed, &[tag::INIT, 0]);
+                        let mut m = Hmm::initialize(
+                            c.n_states,
+                            &family,
+                            &inp.seqs,
+                            clamps,
+                            &opts.priors,
+                            &mut stream,
+                        )?;
+                        match emissions {
+                            Some(e) => m.emissions = e,
+                            None => set_pseudocount(&mut m.emissions, c.pseudocount),
+                        }
+                        if let Some(s) = start {
+                            m.start = s;
+                        }
+                        if let Some(t) = transition {
+                            m.transition = t;
+                        }
+                        Hmm::new(m.start, m.transition, m.emissions)?
+                    } else {
+                        let k = c.n_states;
+                        let d = inp.seqs.first().map_or(1, |s| s.d).max(1);
+                        let s = start.unwrap_or_else(|| vec![1.0 / k as f64; k]);
+                        let t =
+                            transition.unwrap_or_else(|| Mat::from_element(k, k, 1.0 / k as f64));
+                        let e = emissions
+                            .unwrap_or_else(|| dummy_emissions(k, &family, d, c.pseudocount));
+                        Hmm::new(s, t, e)?
+                    };
                     let report = m.fit(&family, &inp.seqs, clamps, &opts)?;
                     Ok((m, report))
                 })

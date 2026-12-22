@@ -1,9 +1,12 @@
 //! Argument coercion shared by every area module.
 
 use numpy::ndarray::{Array2, Array3};
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{
+    IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2,
+    PyReadonlyArrayDyn,
+};
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyString};
+use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use transiograms_core::{Code, Direction, MISSING, Mat, SequenceSet};
 use transiograms_hmm::Sequence;
 
@@ -22,11 +25,20 @@ fn asarray<'py>(obj: &Bound<'py, PyAny>, dtype: &str) -> PyResult<Bound<'py, PyA
 
 /// 1-D float64 values of `obj`.
 pub fn floats(obj: &Bound<PyAny>, what: &str) -> PyResult<Vec<f64>> {
+    if let Ok(array) = obj.extract::<PyReadonlyArray1<f64>>() {
+        return Ok(match array.as_slice() {
+            Ok(s) => s.to_vec(),
+            Err(_) => array.as_array().iter().copied().collect(),
+        });
+    }
     let array: PyReadonlyArray1<f64> = asarray(obj, "float64")
         .map_err(|_| invalid(format!("{what} must be a 1-D numeric array")))?
         .extract()
         .map_err(|_| invalid(format!("{what} must be a 1-D numeric array")))?;
-    Ok(array.as_array().to_vec())
+    Ok(match array.as_slice() {
+        Ok(s) => s.to_vec(),
+        Err(_) => array.as_array().iter().copied().collect(),
+    })
 }
 
 /// A string argument names a column of `data`; anything else is the values themselves.
@@ -48,16 +60,94 @@ pub fn column<'py>(
     })
 }
 
+#[inline]
+fn code_from_f64(c: f64, what: &str) -> PyResult<Code> {
+    if c.is_nan() || c == -1.0 {
+        Ok(MISSING)
+    } else if c >= 0.0 && c.fract() == 0.0 && c < MISSING as f64 {
+        Ok(c as Code)
+    } else {
+        Err(invalid(format!("{what} {BAD_CODES}, found {c}")))
+    }
+}
+
+#[inline]
+fn code_from_i64(c: i64, what: &str) -> PyResult<Code> {
+    if c == -1 {
+        Ok(MISSING)
+    } else if c >= 0 && (c as u64) < MISSING as u64 {
+        Ok(c as Code)
+    } else {
+        Err(invalid(format!("{what} {BAD_CODES}, found {c}")))
+    }
+}
+
+#[inline]
+fn code_from_i32(c: i32, what: &str) -> PyResult<Code> {
+    if c == -1 {
+        Ok(MISSING)
+    } else if c >= 0 {
+        Ok(c as Code)
+    } else {
+        Err(invalid(format!("{what} {BAD_CODES}, found {c}")))
+    }
+}
+
+#[inline]
+fn code_from_u32(c: u32, what: &str) -> PyResult<Code> {
+    if c < MISSING {
+        Ok(c)
+    } else {
+        Err(invalid(format!("{what} {BAD_CODES}, found {c}")))
+    }
+}
+
 /// Codes from int (-1 missing) or float (NaN missing) arrays.
 pub fn codes(obj: &Bound<PyAny>, what: &str) -> PyResult<Vec<Code>> {
+    if let Ok(a) = obj.extract::<PyReadonlyArray1<i64>>() {
+        return match a.as_slice() {
+            Ok(s) => s.iter().map(|&c| code_from_i64(c, what)).collect(),
+            Err(_) => a
+                .as_array()
+                .iter()
+                .map(|&c| code_from_i64(c, what))
+                .collect(),
+        };
+    }
+    if let Ok(a) = obj.extract::<PyReadonlyArray1<i32>>() {
+        return match a.as_slice() {
+            Ok(s) => s.iter().map(|&c| code_from_i32(c, what)).collect(),
+            Err(_) => a
+                .as_array()
+                .iter()
+                .map(|&c| code_from_i32(c, what))
+                .collect(),
+        };
+    }
+    if let Ok(a) = obj.extract::<PyReadonlyArray1<u32>>() {
+        return match a.as_slice() {
+            Ok(s) => s.iter().map(|&c| code_from_u32(c, what)).collect(),
+            Err(_) => a
+                .as_array()
+                .iter()
+                .map(|&c| code_from_u32(c, what))
+                .collect(),
+        };
+    }
+    if let Ok(a) = obj.extract::<PyReadonlyArray1<f64>>() {
+        return match a.as_slice() {
+            Ok(s) => s.iter().map(|&c| code_from_f64(c, what)).collect(),
+            Err(_) => a
+                .as_array()
+                .iter()
+                .map(|&c| code_from_f64(c, what))
+                .collect(),
+        };
+    }
     floats(obj, what)
         .map_err(|_| invalid(format!("{what} {BAD_CODES}; {FROM_LABELS}")))?
         .into_iter()
-        .map(|c| match c {
-            c if c.is_nan() || c == -1.0 => Ok(MISSING),
-            c if c >= 0.0 && c.fract() == 0.0 && c < MISSING as f64 => Ok(c as Code),
-            c => Err(invalid(format!("{what} {BAD_CODES}, found {c}"))),
-        })
+        .map(|c| code_from_f64(c, what))
         .collect()
 }
 
@@ -156,26 +246,44 @@ pub fn codes_i64<'py>(py: Python<'py>, cs: &[Code]) -> Bound<'py, PyArray1<i64>>
     )
 }
 
-/// Checks memory budget for an `(n, k, k)` float64 stack and fills it in place.
-pub fn try_stack_mats<'py>(
+/// Checks memory budget for an `(n, k, k)` float64 stack before allocating.
+pub fn check_stack_mats_memory(n: usize, k: usize, label: &str) -> PyResult<()> {
+    let bytes = transiograms_core::memory::product(&[n as u64, k as u64, k as u64, 8]);
+    transiograms_core::memory::check_opt(bytes, None, label).map_err(to_rust)
+}
+
+/// If `obj` is a 1-D array with a `.shape` attribute, returns its length without copying.
+pub fn array_1d_len_hint(obj: &Bound<PyAny>) -> Option<usize> {
+    let shape: Vec<usize> = obj.getattr("shape").ok()?.extract().ok()?;
+    (shape.len() == 1).then(|| shape[0])
+}
+
+/// If `obj` is a 2-D array of shape `(n, cols)` with a `.shape` attribute, returns `n` without copying.
+pub fn array_2d_cols_len_hint(obj: &Bound<PyAny>, cols: usize) -> Option<usize> {
+    let shape: Vec<usize> = obj.getattr("shape").ok()?.extract().ok()?;
+    (shape.len() == 2 && shape[1] == cols).then(|| shape[0])
+}
+
+/// Checks memory budget for an `(n, k, k)` float64 stack, executes `fill` inside `py.detach`
+/// writing directly into a flat row-major buffer, and wraps it zero-copy into a NumPy array.
+pub fn try_stack_mats_flat<'py>(
     py: Python<'py>,
     n: usize,
     k: usize,
     label: &str,
-    mut fill: impl FnMut(usize) -> PyResult<Mat>,
+    fill: impl FnOnce(&mut [f64]) -> transiograms_core::Result<()> + Send,
 ) -> PyResult<Bound<'py, PyArray3<f64>>> {
-    let bytes = transiograms_core::memory::product(&[n as u64, k as u64, k as u64, 8]);
-    transiograms_core::memory::check_opt(bytes, None, label).map_err(to_rust)?;
-    let mut out = Array3::<f64>::zeros((n, k, k));
-    for idx in 0..n {
-        let m = fill(idx)?;
-        for i in 0..k {
-            for j in 0..k {
-                out[(idx, i, j)] = m[(i, j)];
-            }
-        }
-    }
-    Ok(out.into_pyarray(py))
+    check_stack_mats_memory(n, k, label)?;
+    let flat = py
+        .detach(|| -> transiograms_core::Result<Vec<f64>> {
+            let mut out = vec![0.0f64; n * k * k];
+            fill(&mut out)?;
+            Ok(out)
+        })
+        .map_err(to_rust)?;
+    Ok(Array3::from_shape_vec((n, k, k), flat)
+        .expect("flat buffer matches (n, k, k)")
+        .into_pyarray(py))
 }
 
 /// Resolves point coordinates, codes, optional holes, and `k` from either a protocol object
@@ -270,15 +378,21 @@ pub struct SequenceArgs<'py> {
 }
 
 fn median(mut v: Vec<f64>) -> Option<f64> {
-    if v.is_empty() {
+    let n = v.len();
+    if n == 0 {
         return None;
     }
-    v.sort_by(f64::total_cmp);
-    let n = v.len();
+    let mid = n / 2;
+    let (lo, hi_val, _) = v.select_nth_unstable_by(mid, f64::total_cmp);
     Some(if n % 2 == 1 {
-        v[n / 2]
+        *hi_val
     } else {
-        0.5 * (v[n / 2 - 1] + v[n / 2])
+        let lo_max = lo
+            .iter()
+            .copied()
+            .max_by(f64::total_cmp)
+            .expect("n >= 2 so lo is non-empty");
+        0.5 * (lo_max + *hi_val)
     })
 }
 
@@ -400,7 +514,46 @@ pub struct RowMap {
     pub direction: Direction,
 }
 
+/// Reverses rows of a contiguous row-major `(t, d)` flat buffer in place (`O(1)` extra RAM).
+pub(crate) fn reverse_rows_in_place(x: &mut [f64], d: usize) {
+    if d == 0 {
+        return;
+    }
+    let t = x.len() / d;
+    if t <= 1 {
+        return;
+    }
+    if d == 1 {
+        x.reverse();
+        return;
+    }
+    let half = t / 2;
+    for i in 0..half {
+        let j = t - 1 - i;
+        let (lo, hi) = x.split_at_mut(j * d);
+        lo[i * d..(i + 1) * d].swap_with_slice(&mut hi[..d]);
+    }
+}
+
 pub fn matrix(obj: &Bound<PyAny>, what: &str) -> PyResult<(usize, usize, Vec<f64>)> {
+    if let Ok(a) = obj.extract::<PyReadonlyArray2<f64>>() {
+        let view = a.as_array();
+        let (t, d) = view.dim();
+        let v = match a.as_slice() {
+            Ok(s) => s.to_vec(),
+            Err(_) => view.iter().copied().collect(),
+        };
+        return Ok((t, d, v));
+    }
+    if let Ok(a) = obj.extract::<PyReadonlyArray1<f64>>() {
+        let view = a.as_array();
+        let t = view.len();
+        let v = match a.as_slice() {
+            Ok(s) => s.to_vec(),
+            Err(_) => view.iter().copied().collect(),
+        };
+        return Ok((t, 1, v));
+    }
     let array =
         asarray(obj, "float64").map_err(|_| invalid(format!("{what} must be a numeric array")))?;
     let ndim: usize = array.getattr("ndim")?.extract()?;
@@ -412,18 +565,22 @@ pub fn matrix(obj: &Bound<PyAny>, what: &str) -> PyResult<(usize, usize, Vec<f64
     let a: PyReadonlyArray2<f64> = array.extract()?;
     let view = a.as_array();
     let (t, d) = view.dim();
-    Ok((t, d, view.iter().copied().collect()))
+    let v = match a.as_slice() {
+        Ok(s) => s.to_vec(),
+        Err(_) => view.iter().copied().collect(),
+    };
+    Ok((t, d, v))
 }
 
 /// HMM input: a list of arrays (one per hole) or one array plus per-row `holes`, or a protocol
-/// object.
-pub fn sequences(
-    obj: &Bound<PyAny>,
-    holes: Option<&Bound<PyAny>>,
-    data: Option<&Bound<PyAny>>,
+/// object. Also returns the validated protocol columns dict when resolved from a protocol object.
+pub fn sequences_with_proto<'py>(
+    obj: &Bound<'py, PyAny>,
+    holes: Option<&Bound<'py, PyAny>>,
+    data: Option<&Bound<'py, PyAny>>,
     direction: Direction,
     d_expected: Option<usize>,
-) -> PyResult<(Vec<Sequence>, RowMap)> {
+) -> PyResult<(Vec<Sequence>, RowMap, Option<Bound<'py, PyDict>>)> {
     let obj_is_proto = crate::protocol::is_protocol(obj)?;
     let data_is_proto = crate::protocol::is_opt_protocol(data)?;
     let mut proto_holes: Option<Vec<String>> = None;
@@ -479,7 +636,7 @@ pub fn sequences(
                 "give holes= only with a single array, not with a list of arrays",
             ));
         }
-        let mut lengths = Vec::new();
+        let mut lengths = Vec::with_capacity(items.len());
         for (i, item) in items.iter().enumerate() {
             let (t, d, x) = matrix(&item, &format!("sequences[{i}]"))?;
             check_d(d)?;
@@ -493,27 +650,31 @@ pub fn sequences(
         check_d(d)?;
         n_rows = t;
         let ids = match holes.filter(|h| !h.is_none()) {
-            Some(h) => hole_ids(Some(&column(effective_data, h, "holes")?), t)?,
+            Some(h) => Some(hole_ids(Some(&column(effective_data, h, "holes")?), t)?),
             None => match proto_holes {
-                Some(ph) if ph.len() == t => ph,
-                _ => hole_ids(None, t)?,
+                Some(ph) if ph.len() == t => Some(ph),
+                _ => None,
             },
         };
-        let mut order: std::collections::HashMap<&str, usize> = Default::default();
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        for (row, id) in ids.iter().enumerate() {
-            let g = *order.entry(id).or_insert_with(|| {
-                groups.push(Vec::new());
-                groups.len() - 1
-            });
-            groups[g].push(row);
-        }
-        for rows in groups {
-            let values = rows
-                .iter()
-                .flat_map(|&r| x[r * d..(r + 1) * d].iter().copied())
-                .collect();
-            pieces.push((d, values, rows));
+        if let Some(ids) = ids {
+            let mut order: std::collections::HashMap<&str, usize> = Default::default();
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            for (row, id) in ids.iter().enumerate() {
+                let g = *order.entry(id).or_insert_with(|| {
+                    groups.push(Vec::new());
+                    groups.len() - 1
+                });
+                groups[g].push(row);
+            }
+            for rows in groups {
+                let mut values = Vec::with_capacity(rows.len() * d);
+                for &r in &rows {
+                    values.extend_from_slice(&x[r * d..(r + 1) * d]);
+                }
+                pieces.push((d, values, rows));
+            }
+        } else if t > 0 {
+            pieces.push((d, x, (0..t).collect()));
         }
     }
     let mut seqs = Vec::with_capacity(pieces.len());
@@ -521,7 +682,7 @@ pub fn sequences(
     for (d, mut x, mut rows) in pieces {
         if direction == Direction::Up {
             rows.reverse();
-            x = x.chunks(d.max(1)).rev().flatten().copied().collect();
+            reverse_rows_in_place(&mut x, d);
         }
         seqs.push(Sequence {
             t: rows.len(),
@@ -538,18 +699,56 @@ pub fn sequences(
             list,
             direction,
         },
+        proto_cols,
     ))
+}
+
+/// HMM input: a list of arrays (one per hole) or one array plus per-row `holes`, or a protocol
+/// object.
+pub fn sequences(
+    obj: &Bound<PyAny>,
+    holes: Option<&Bound<PyAny>>,
+    data: Option<&Bound<PyAny>>,
+    direction: Direction,
+    d_expected: Option<usize>,
+) -> PyResult<(Vec<Sequence>, RowMap)> {
+    let (seqs, map, _) = sequences_with_proto(obj, holes, data, direction, d_expected)?;
+    Ok((seqs, map))
+}
+
+fn coords_from_2d(a: &PyReadonlyArray2<f64>, what: &str) -> PyResult<Vec<[f64; 3]>> {
+    let view = a.as_array();
+    let (n, d) = view.dim();
+    match d {
+        3 => Ok(match a.as_slice() {
+            Ok(s) => s.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+            Err(_) => (0..n)
+                .map(|i| [view[(i, 0)], view[(i, 1)], view[(i, 2)]])
+                .collect(),
+        }),
+        2 => Ok(match a.as_slice() {
+            Ok(s) => s.chunks_exact(2).map(|c| [c[0], c[1], 0.0]).collect(),
+            Err(_) => (0..n).map(|i| [view[(i, 0)], view[(i, 1)], 0.0]).collect(),
+        }),
+        _ => Err(invalid(format!("{what} must have shape (n, 3) or (n, 2)"))),
+    }
 }
 
 /// `(n, 3)` coordinates; `(n, 2)` gets z = 0.
 pub fn coords(obj: &Bound<PyAny>, what: &str) -> PyResult<Vec<[f64; 3]>> {
-    let (n, d, x) = matrix(obj, what)?;
-    match d {
-        3 => Ok((0..n)
-            .map(|i| [x[3 * i], x[3 * i + 1], x[3 * i + 2]])
-            .collect()),
-        2 => Ok((0..n).map(|i| [x[2 * i], x[2 * i + 1], 0.0]).collect()),
-        _ => Err(invalid(format!("{what} must have shape (n, 3) or (n, 2)"))),
+    if let Ok(a) = obj.extract::<PyReadonlyArray2<f64>>() {
+        return coords_from_2d(&a, what);
+    }
+    let array =
+        asarray(obj, "float64").map_err(|_| invalid(format!("{what} must be a numeric array")))?;
+    if let Ok(a) = array.extract::<PyReadonlyArray2<f64>>() {
+        return coords_from_2d(&a, what);
+    }
+    let ndim: usize = array.getattr("ndim")?.extract()?;
+    if ndim == 1 {
+        Err(invalid(format!("{what} must have shape (n, 3) or (n, 2)")))
+    } else {
+        Err(invalid(format!("{what} must have shape (t,) or (t, d)")))
     }
 }
 
@@ -575,6 +774,11 @@ pub fn mat3<'py>(py: Python<'py>, ms: &[Mat], r: usize, c: usize) -> Bound<'py, 
 
 /// A 2-D float64 matrix.
 pub fn mat(obj: &Bound<PyAny>, what: &str) -> PyResult<Mat> {
+    if let Ok(a) = obj.extract::<PyReadonlyArray2<f64>>() {
+        let v = a.as_array();
+        let (r, c) = v.dim();
+        return Ok(Mat::from_fn(r, c, |i, j| v[(i, j)]));
+    }
     let array =
         asarray(obj, "float64").map_err(|_| invalid(format!("{what} must be a numeric matrix")))?;
     let a: PyReadonlyArray2<f64> = array
@@ -585,26 +789,57 @@ pub fn mat(obj: &Bound<PyAny>, what: &str) -> PyResult<Mat> {
     Ok(Mat::from_fn(r, c, |i, j| v[(i, j)]))
 }
 
-/// `(n, 3)` lags or one `(3,)` lag; the flag says whether one lag was given.
-pub fn lags3(obj: &Bound<PyAny>, what: &str) -> PyResult<(Vec<[f64; 3]>, bool)> {
-    let array = asarray(obj, "float64").map_err(|_| invalid(format!("{what} must be numeric")))?;
-    let ndim: usize = array.getattr("ndim")?.extract()?;
-    let single = ndim == 1;
-    let (n, d, x) = matrix(&array, what)?;
-    let (n, d, x) = if single { (1, n, x) } else { (n, d, x) };
+fn lags3_from_2d(a: &PyReadonlyArray2<f64>, what: &str) -> PyResult<Vec<[f64; 3]>> {
+    let view = a.as_array();
+    let (n, d) = view.dim();
     if d != 3 {
         return Err(invalid(format!("{what} must have shape (3,) or (n, 3)")));
     }
-    Ok((
-        (0..n)
-            .map(|i| [x[3 * i], x[3 * i + 1], x[3 * i + 2]])
+    Ok(match a.as_slice() {
+        Ok(s) => s.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+        Err(_) => (0..n)
+            .map(|i| [view[(i, 0)], view[(i, 1)], view[(i, 2)]])
             .collect(),
-        single,
-    ))
+    })
+}
+
+fn lags3_from_1d(a: &PyReadonlyArray1<f64>, what: &str) -> PyResult<Vec<[f64; 3]>> {
+    let view = a.as_array();
+    if view.len() != 3 {
+        return Err(invalid(format!("{what} must have shape (3,) or (n, 3)")));
+    }
+    Ok(vec![[view[0], view[1], view[2]]])
+}
+
+/// `(n, 3)` lags or one `(3,)` lag; the flag says whether one lag was given.
+pub fn lags3(obj: &Bound<PyAny>, what: &str) -> PyResult<(Vec<[f64; 3]>, bool)> {
+    if let Ok(a) = obj.extract::<PyReadonlyArray2<f64>>() {
+        return Ok((lags3_from_2d(&a, what)?, false));
+    }
+    if let Ok(a) = obj.extract::<PyReadonlyArray1<f64>>() {
+        return Ok((lags3_from_1d(&a, what)?, true));
+    }
+    let array = asarray(obj, "float64").map_err(|_| invalid(format!("{what} must be numeric")))?;
+    if let Ok(a) = array.extract::<PyReadonlyArray2<f64>>() {
+        return Ok((lags3_from_2d(&a, what)?, false));
+    }
+    if let Ok(a) = array.extract::<PyReadonlyArray1<f64>>() {
+        return Ok((lags3_from_1d(&a, what)?, true));
+    }
+    Err(invalid(format!("{what} must have shape (t,) or (t, d)")))
 }
 
 /// Whether `obj` is 0-dimensional; size-1 arrays are not scalars on any NumPy version.
 pub fn is_scalar(obj: &Bound<PyAny>) -> PyResult<bool> {
+    if obj.is_instance_of::<PyFloat>() || obj.is_instance_of::<PyInt>() {
+        return Ok(true);
+    }
+    if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
+        return Ok(false);
+    }
+    if let Ok(ndim) = obj.getattr("ndim").and_then(|n| n.extract::<usize>()) {
+        return Ok(ndim == 0);
+    }
     Ok(obj
         .py()
         .import("numpy")?
@@ -635,21 +870,42 @@ pub fn hole_indices(ids: &[String]) -> Vec<u32> {
         .collect()
 }
 
+fn copy_bool_array(a: &PyReadonlyArrayDyn<bool>, n: usize) -> PyResult<Vec<bool>> {
+    let view = a.as_array();
+    let len = view.len();
+    if len != n {
+        return Err(invalid(format!("mask has {len} values for {n} cells")));
+    }
+    Ok(match a.as_slice() {
+        Ok(s) => s.to_vec(),
+        Err(_) => view.iter().copied().collect(),
+    })
+}
+
 /// Mask of `n` booleans, or None.
 pub fn mask(obj: Option<&Bound<PyAny>>, n: usize) -> PyResult<Option<Vec<bool>>> {
     let Some(obj) = obj.filter(|o| !o.is_none()) else {
         return Ok(None);
     };
-    let m: Vec<bool> = flat_list(obj, "bool")?
+    if let Ok(a) = obj.extract::<PyReadonlyArray1<bool>>() {
+        let view = a.as_array();
+        let len = view.len();
+        if len != n {
+            return Err(invalid(format!("mask has {len} values for {n} cells")));
+        }
+        return Ok(Some(match a.as_slice() {
+            Ok(s) => s.to_vec(),
+            Err(_) => view.iter().copied().collect(),
+        }));
+    }
+    if let Ok(a) = obj.extract::<PyReadonlyArrayDyn<bool>>() {
+        return Ok(Some(copy_bool_array(&a, n)?));
+    }
+    let arr = asarray(obj, "bool").map_err(|_| invalid("mask must be a boolean array"))?;
+    let a: PyReadonlyArrayDyn<bool> = arr
         .extract()
         .map_err(|_| invalid("mask must be a boolean array"))?;
-    if m.len() != n {
-        return Err(invalid(format!(
-            "mask has {} values for {n} cells",
-            m.len()
-        )));
-    }
-    Ok(Some(m))
+    Ok(Some(copy_bool_array(&a, n)?))
 }
 
 /// A `seed` argument as u64, or InvalidInput naming it when it is outside `0..2**64`.

@@ -312,16 +312,32 @@ py_class_impl! {
             py: Python<'py>,
             coords: &Bound<'py, PyAny>,
             codes: Option<&Bound<'py, PyAny>>,
-            mask: Option<Vec<bool>>,
+            mask: Option<&Bound<'py, PyAny>>,
         ) -> PyResult<(Bound<'py, PyArray1<u64>>, Bound<'py, PyArray1<i64>>)> {
             let pts = resolve_points(coords, codes, None, None, None, false)?;
-            let s = self
-                .0
-                .snap(&pts.coords, &pts.codes, mask.as_deref())
+            let m = crate::args::mask(mask, self.0.n_cells())?;
+            let g = &self.0;
+            let (cells, codes_out) = py
+                .detach(|| -> transiograms_core::Result<(Vec<u64>, Vec<i64>)> {
+                    let s = g.snap(&pts.coords, &pts.codes, m.as_deref())?;
+                    let cells = s.cells.into_iter().map(|c| c as u64).collect();
+                    let codes_out = s
+                        .codes
+                        .into_iter()
+                        .map(|c| {
+                            if c == transiograms_core::MISSING {
+                                -1
+                            } else {
+                                c as i64
+                            }
+                        })
+                        .collect();
+                    Ok((cells, codes_out))
+                })
                 .map_err(to_rust)?;
             Ok((
-                PyArray1::from_vec(py, s.cells.into_iter().map(|c| c as u64).collect()),
-                codes_i64(py, &s.codes),
+                PyArray1::from_vec(py, cells),
+                PyArray1::from_vec(py, codes_out),
             ))
         }
 
@@ -358,7 +374,25 @@ py_class_impl! {
             let n = self.0.n_cells();
             transiograms_core::memory::check((n as u64).saturating_mul(24), None, "Grid.coords")
                 .map_err(to_rust)?;
-            let flat: Vec<f64> = (0..n).flat_map(|i| self.0.centroid(i)).collect();
+            let g = &self.0;
+            let flat = py.detach(|| {
+                let [nx, ny, nz] = g.count;
+                let [ox, oy, oz] = g.origin;
+                let [sx, sy, sz] = g.size;
+                let mut flat = Vec::with_capacity(n * 3);
+                for iz in 0..nz {
+                    let z = oz + (iz as f64 + 0.5) * sz;
+                    for iy in 0..ny {
+                        let y = oy + (iy as f64 + 0.5) * sy;
+                        for ix in 0..nx {
+                            flat.push(ox + (ix as f64 + 0.5) * sx);
+                            flat.push(y);
+                            flat.push(z);
+                        }
+                    }
+                }
+                flat
+            });
             Ok(Array2::from_shape_vec((n, 3), flat).unwrap().into_pyarray(py))
         };
     }

@@ -260,6 +260,22 @@ fn array_2d<'py, T: Element>(
     Ok(obj.extract()?)
 }
 
+fn req_f64_1d_array<'py>(
+    d: &Bound<'py, PyDict>,
+    key: &str,
+    label: &str,
+    len: usize,
+    finite: bool,
+) -> PyResult<PyReadonlyArray1<'py, f64>> {
+    let a = array_1d::<f64>(&req(d, key)?, label, "float64", Some(len))?;
+    let s = a.as_slice()?;
+    ensure!(
+        !finite || s.iter().all(|v| v.is_finite()),
+        "{label} must be finite"
+    );
+    Ok(a)
+}
+
 fn req_f64_1d(
     d: &Bound<PyDict>,
     key: &str,
@@ -267,23 +283,11 @@ fn req_f64_1d(
     len: usize,
     finite: bool,
 ) -> PyResult<Vec<f64>> {
-    let a = array_1d::<f64>(&req(d, key)?, label, "float64", Some(len))?;
-    let s = a.as_slice()?;
-    ensure!(
-        !finite || s.iter().all(|v| v.is_finite()),
-        "{label} must be finite"
-    );
-    Ok(s.to_vec())
+    let a = req_f64_1d_array(d, key, label, len, finite)?;
+    Ok(a.as_slice()?.to_vec())
 }
 
-fn check_monotonic_u64(
-    arr: &Bound<PyAny>,
-    key: &str,
-    strict: bool,
-    bound: u64,
-) -> PyResult<Vec<u64>> {
-    let a = array_1d::<u64>(arr, key, "uint64", None)?;
-    let s = a.as_slice()?;
+fn validate_monotonic_u64_slice(s: &[u64], key: &str, strict: bool, bound: u64) -> PyResult<()> {
     let ordered = s
         .windows(2)
         .all(|w| if strict { w[1] > w[0] } else { w[1] >= w[0] });
@@ -302,10 +306,38 @@ fn check_monotonic_u64(
             "{key} value {last} is out of bounds for {bound} parent cells"
         );
     }
+    Ok(())
+}
+
+fn validate_monotonic_u64(
+    arr: &Bound<PyAny>,
+    key: &str,
+    strict: bool,
+    bound: u64,
+) -> PyResult<usize> {
+    let a = array_1d::<u64>(arr, key, "uint64", None)?;
+    let s = a.as_slice()?;
+    validate_monotonic_u64_slice(s, key, strict, bound)?;
+    Ok(s.len())
+}
+
+fn check_monotonic_u64(
+    arr: &Bound<PyAny>,
+    key: &str,
+    strict: bool,
+    bound: u64,
+) -> PyResult<Vec<u64>> {
+    let a = array_1d::<u64>(arr, key, "uint64", None)?;
+    let s = a.as_slice()?;
+    validate_monotonic_u64_slice(s, key, strict, bound)?;
     Ok(s.to_vec())
 }
 
-fn check_hole_index(arr: &Bound<PyAny>, key: &str, n_holes: usize) -> PyResult<Vec<i32>> {
+fn validate_hole_index_array<'py>(
+    arr: &Bound<'py, PyAny>,
+    key: &str,
+    n_holes: usize,
+) -> PyResult<PyReadonlyArray1<'py, i32>> {
     let a = array_1d::<i32>(arr, key, "int32", None)?;
     let s = a.as_slice()?;
     let h_len = n_holes as i32;
@@ -315,7 +347,12 @@ fn check_hole_index(arr: &Bound<PyAny>, key: &str, n_holes: usize) -> PyResult<V
             "{key}[{r}] = {h} is out of range for {h_len} holes"
         );
     }
-    Ok(s.to_vec())
+    Ok(a)
+}
+
+fn check_hole_index(arr: &Bound<PyAny>, key: &str, n_holes: usize) -> PyResult<Vec<i32>> {
+    let a = validate_hole_index_array(arr, key, n_holes)?;
+    Ok(a.as_slice()?.to_vec())
 }
 
 fn check_int32_codes(arr: &Bound<PyAny>, k: usize, key: &str) -> PyResult<()> {
@@ -329,6 +366,20 @@ fn check_int32_codes(arr: &Bound<PyAny>, k: usize, key: &str) -> PyResult<()> {
             k.saturating_sub(1)
         );
     }
+    Ok(())
+}
+
+fn validate_coords_array(
+    arr: &Bound<PyAny>,
+    key: &str,
+    expected_rows: Option<usize>,
+) -> PyResult<()> {
+    let a = array_2d::<f64>(arr, key, "float64", expected_rows, 3)?;
+    let s = a.as_slice()?;
+    ensure!(
+        s.iter().all(|v| v.is_finite()),
+        "{key} must contain finite coordinates"
+    );
     Ok(())
 }
 
@@ -620,7 +671,6 @@ fn validate_table_fields(
     n_rows: usize,
     extra_cat_cols: &[(&str, Bound<PyAny>)],
 ) -> PyResult<()> {
-    let np = d.py().import("numpy")?;
     let columns = req_dict(d, "columns")?;
     let units = req_dict(d, "units")?;
     let categories = req_dict(d, "categories")?;
@@ -673,11 +723,16 @@ fn validate_table_fields(
                 "float64" | "float32" | "int64" | "int32" | "bool"
             ) || matches!(dtype_kind.as_str(), "U" | "T");
             ensure!(allowed, "{key_label} has unsupported dtype {dtype_name}");
-            if matches!(dtype_name.as_str(), "float64" | "float32") {
+            if dtype_name == "float64" {
+                let a: PyReadonlyArray1<f64> = col_v.extract()?;
                 ensure!(
-                    !np.call_method1("isinf", (&col_v,))?
-                        .call_method0("any")?
-                        .extract::<bool>()?,
+                    !a.as_slice()?.iter().any(|v| v.is_infinite()),
+                    "{key_label} must not contain +/- Inf"
+                );
+            } else if dtype_name == "float32" {
+                let a: PyReadonlyArray1<f32> = col_v.extract()?;
+                ensure!(
+                    !a.as_slice()?.iter().any(|v| v.is_infinite()),
                     "{key_label} must not contain +/- Inf"
                 );
             }
@@ -744,7 +799,7 @@ pub fn validate_grid_or_block_model(
         }
         "subblocked" => {
             require_none(d, "subblocked", &["index"])?;
-            let n_rows = check_monotonic_u64(&req(d, "parent")?, "parent", false, n_parent)?.len();
+            let n_rows = validate_monotonic_u64(&req(d, "parent")?, "parent", false, n_parent)?;
             let off_arr =
                 array_2d::<f32>(&req(d, "offset")?, "offset", "float32", Some(n_rows), 3)?;
             let sc_arr = array_2d::<f32>(&req(d, "scale")?, "scale", "float32", Some(n_rows), 3)?;
@@ -942,7 +997,8 @@ pub fn validate_composites_dict(
     let (hi, fd, td) = validate_hole_from_to(d, &holes)?;
     let n_rows = hi.len();
     let xyz = check_coords_array(&req(d, "coords")?, "coords", Some(n_rows))?;
-    let lengths = req_f64_1d(d, "length", "length", n_rows, false)?;
+    let lengths_arr = req_f64_1d_array(d, "length", "length", n_rows, false)?;
+    let lengths = lengths_arr.as_slice()?;
     for r in 0..n_rows {
         ensure!(
             lengths[r].is_finite() && lengths[r] > 0.0 && lengths[r] <= td[r] - fd[r] + 1e-9,
@@ -1018,7 +1074,7 @@ pub fn validate_drillholes_dict(d: &Bound<PyDict>) -> PyResult<Vec<String>> {
     )?;
     let holes = validate_holes(&req(d, "holes")?, "holes")?;
     let h_count = holes.len();
-    check_coords_array(&req(d, "coords")?, "coords", Some(h_count))?;
+    validate_coords_array(&req(d, "coords")?, "coords", Some(h_count))?;
     validate_table_fields(d, h_count, &[])?;
 
     if let Some(s_dict) = opt_dict(d, "survey")? {
@@ -1027,14 +1083,21 @@ pub fn validate_drillholes_dict(d: &Bound<PyDict>) -> PyResult<Vec<String>> {
             &["hole_index", "depth", "azimuth", "dip"],
             "survey",
         )?;
-        let shi = check_hole_index(
+        let shi_arr = validate_hole_index_array(
             &req(&s_dict, "hole_index")?,
             "survey[\"hole_index\"]",
             h_count,
         )?;
-        let depth = req_f64_1d(&s_dict, "depth", "survey[\"depth\"]", shi.len(), true)?;
-        let azimuth = req_f64_1d(&s_dict, "azimuth", "survey[\"azimuth\"]", shi.len(), true)?;
-        let dip = req_f64_1d(&s_dict, "dip", "survey[\"dip\"]", shi.len(), true)?;
+        let shi = shi_arr.as_slice()?;
+        let depth_arr = req_f64_1d_array(&s_dict, "depth", "survey[\"depth\"]", shi.len(), true)?;
+        let azimuth_arr =
+            req_f64_1d_array(&s_dict, "azimuth", "survey[\"azimuth\"]", shi.len(), true)?;
+        let dip_arr = req_f64_1d_array(&s_dict, "dip", "survey[\"dip\"]", shi.len(), true)?;
+        let (depth, azimuth, dip) = (
+            depth_arr.as_slice()?,
+            azimuth_arr.as_slice()?,
+            dip_arr.as_slice()?,
+        );
         for i in 0..shi.len() {
             ensure!(
                 depth[i] >= 0.0,
@@ -1093,8 +1156,9 @@ pub fn validate_drillholes_dict(d: &Bound<PyDict>) -> PyResult<Vec<String>> {
         );
     }
     let w_count = po[h_count] as usize;
-    check_coords_array(&req(d, "path_coords")?, "path_coords", Some(w_count))?;
-    let pd = req_f64_1d(d, "path_depths", "path_depths", w_count, true)?;
+    validate_coords_array(&req(d, "path_coords")?, "path_coords", Some(w_count))?;
+    let pd_arr = req_f64_1d_array(d, "path_depths", "path_depths", w_count, true)?;
+    let pd = pd_arr.as_slice()?;
     for h in 0..h_count {
         let (start, end) = (po[h] as usize, po[h + 1] as usize);
         ensure!(

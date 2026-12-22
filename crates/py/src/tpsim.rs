@@ -3,6 +3,7 @@
 use numpy::{PyArray1, PyArray2, PyArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use rayon::prelude::*;
 use transiograms_core::{Categories, Grid, MISSING, Prediction, Realizations, Snapped, memory};
 use transiograms_tpsim::{Options, QuenchOptions};
 use transiograms_transiogram::TransitionModel;
@@ -63,8 +64,9 @@ pub(crate) fn hard<'py>(
         )));
     }
     let m = crate::protocol::merge_masks(proto_mask, mask, g.n_cells())?;
-    let snapped = g
-        .snap(&pts.coords, &pts.codes, m.as_deref())
+    let py = grid.py();
+    let snapped = py
+        .detach(|| g.snap(&pts.coords, &pts.codes, m.as_deref()))
         .map_err(to_rust)?;
     Ok(HardResolved {
         grid: g,
@@ -78,6 +80,15 @@ pub(crate) fn hard<'py>(
 
 fn probabilities<'py>(py: Python<'py>, k: usize, p: &[f64]) -> PyResult<Bound<'py, PyArray2<f64>>> {
     PyArray1::from_slice(py, p).reshape([p.len() / k.max(1), k])
+}
+
+fn probabilities_vec<'py>(
+    py: Python<'py>,
+    k: usize,
+    p: Vec<f64>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let rows = p.len() / k.max(1);
+    PyArray1::from_vec(py, p).reshape([rows, k])
 }
 
 fn valid_codes(c: &[u32], k: usize, what: &str) -> PyResult<()> {
@@ -204,7 +215,7 @@ pub struct PyRealizations {
 }
 
 impl PyRealizations {
-    fn frequencies(&self) -> PyResult<Prediction> {
+    fn frequencies(&self, py: Python) -> PyResult<Prediction> {
         let (n, cells, k) = (self.r.n, self.r.n_cells, self.r.k);
         memory::check(
             (cells as u64).saturating_mul(k as u64 * 8 + 12),
@@ -212,21 +223,49 @@ impl PyRealizations {
             "realization frequencies",
         )
         .map_err(to_rust)?;
-        let mut p = vec![0.0; cells * k];
-        for r in 0..n {
-            for (c, &code) in self.r.codes[r * cells..(r + 1) * cells].iter().enumerate() {
-                if code != MISSING {
-                    p[c * k + code as usize] += 1.0;
+        let codes = &self.r.codes;
+        let pred = py.detach(|| {
+            let mut p = vec![0.0f64; cells * k];
+            const TILE: usize = 4096;
+            if cells > 0 && k > 0 {
+                let process_tile = |tile_idx: usize, p_tile: &mut [f64]| {
+                    let c_start = tile_idx * TILE;
+                    let tile_len = p_tile.len() / k;
+                    let c_end = c_start + tile_len;
+                    let mut counts = vec![0u32; tile_len * k];
+                    for r in 0..n {
+                        let row = &codes[r * cells + c_start..r * cells + c_end];
+                        for (local_c, &code) in row.iter().enumerate() {
+                            if code != MISSING {
+                                counts[local_c * k + code as usize] += 1;
+                            }
+                        }
+                    }
+                    for (p_row, c_row) in p_tile.chunks_exact_mut(k).zip(counts.chunks_exact(k)) {
+                        let total: u64 = c_row.iter().map(|&v| v as u64).sum();
+                        if total > 0 {
+                            let denom = total as f64;
+                            for (dst, &cnt) in p_row.iter_mut().zip(c_row) {
+                                *dst = cnt as f64 / denom;
+                            }
+                        } else {
+                            p_row.fill(f64::NAN);
+                        }
+                    }
+                };
+                if cells >= TILE * 2 && n > 0 {
+                    p.par_chunks_mut(TILE * k)
+                        .enumerate()
+                        .for_each(|(tile_idx, p_tile)| process_tile(tile_idx, p_tile));
+                } else {
+                    for (tile_idx, p_tile) in p.chunks_mut(TILE * k).enumerate() {
+                        process_tile(tile_idx, p_tile);
+                    }
                 }
             }
-        }
-        for row in p.chunks_mut(k) {
-            let total: f64 = row.iter().sum();
-            for v in row {
-                *v = if total > 0.0 { *v / total } else { f64::NAN };
-            }
-        }
-        Ok(Prediction::from_probabilities(k, p, 0.0))
+            Prediction::from_probabilities(k, p, 0.0)
+        });
+        Ok(pred)
     }
 }
 
@@ -293,27 +332,73 @@ py_class_impl! {
                 "int64 realizations",
             )
             .map_err(to_rust)?;
-            codes_i64(py, &self.r.codes).reshape([n, cells])
+            let codes = &self.r.codes;
+            let flat: Vec<i64> = py.detach(|| {
+                codes
+                    .iter()
+                    .map(|&c| if c == MISSING { -1 } else { c as i64 })
+                    .collect()
+            });
+            PyArray1::from_vec(py, flat).reshape([n, cells])
         };
         /// ``(n, k)`` category proportions of each realization over active cells.
         proportions(self, py) -> PyResult<Bound<'py, PyArray2<f64>>> => {
             let (n, cells, k) = (self.r.n, self.r.n_cells, self.r.k);
-            let mut p = vec![0.0; n * k];
-            for r in 0..n {
-                let row = &self.r.codes[r * cells..(r + 1) * cells];
-                let active = row.iter().filter(|&&c| c != MISSING).count().max(1) as f64;
-                for &c in row.iter().filter(|&&c| c != MISSING) {
-                    p[r * k + c as usize] += 1.0 / active;
+            let codes = &self.r.codes;
+            let p = py.detach(|| {
+                let mut p = vec![0.0f64; n * k];
+                if k == 0 {
+                    return p;
                 }
-            }
-            probabilities(py, k, &p)
+                let compute_row = |r: usize, dst: &mut [f64]| {
+                    let row = &codes[r * cells..(r + 1) * cells];
+                    let mut counts = vec![0u64; k];
+                    let mut active = 0u64;
+                    for &c in row {
+                        if c != MISSING {
+                            counts[c as usize] += 1;
+                            active += 1;
+                        }
+                    }
+                    let denom = active.max(1) as f64;
+                    for (d, &cnt) in dst.iter_mut().zip(&counts) {
+                        *d = cnt as f64 / denom;
+                    }
+                };
+                if n >= 4 && cells >= 4096 {
+                    p.par_chunks_exact_mut(k)
+                        .enumerate()
+                        .for_each(|(r, dst)| compute_row(r, dst));
+                } else {
+                    for (r, dst) in p.chunks_exact_mut(k).enumerate() {
+                        compute_row(r, dst);
+                    }
+                }
+                p
+            });
+            probabilities_vec(py, k, p)
         };
         /// ``(n_cells, k)`` frequency of each category over the realizations.
-        probabilities(self, py) -> PyResult<Bound<'py, PyArray2<f64>>> => probabilities(py, self.r.k, &self.frequencies()?.probabilities);
+        probabilities(self, py) -> PyResult<Bound<'py, PyArray2<f64>>> => {
+            let freq = self.frequencies(py)?;
+            probabilities_vec(py, self.r.k, freq.probabilities)
+        };
         /// int64 most frequent category per cell (lowest code on ties), -1 outside the mask.
-        most_likely(self, py) -> PyResult<Bound<'py, PyArray1<i64>>> => Ok(codes_i64(py, &self.frequencies()?.most_likely));
+        most_likely(self, py) -> PyResult<Bound<'py, PyArray1<i64>>> => {
+            let freq = self.frequencies(py)?;
+            let ml: Vec<i64> = py.detach(|| {
+                freq.most_likely
+                    .iter()
+                    .map(|&c| if c == MISSING { -1 } else { c as i64 })
+                    .collect()
+            });
+            Ok(PyArray1::from_vec(py, ml))
+        };
         /// Shannon entropy of ``probabilities`` over ``ln k``, in [0, 1].
-        entropy(self, py) -> PyResult<Bound<'py, PyArray1<f64>>> => Ok(vec1(py, self.frequencies()?.entropy));
+        entropy(self, py) -> PyResult<Bound<'py, PyArray1<f64>>> => {
+            let freq = self.frequencies(py)?;
+            Ok(vec1(py, freq.entropy))
+        };
         /// ``(n,)`` fraction of cells clipped during sequential simulation (zeros for MCRF).
         corrected(self, py) -> Bound<'py, PyArray1<f64>> => vec1(py, self.r.corrected.clone());
         /// Quenching objective after each sweep, per realization (empty for MCRF).

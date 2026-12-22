@@ -14,7 +14,8 @@ use transiograms_hsmm::{
 use crate::args::{floats, opt_map, parse_enum, to_rust, vec1, vec1_i64};
 use crate::core::{json, unjson};
 use crate::hmm::{
-    Common, Engine, PyHiddenMarkovModel, distributions, extract_start_transition, set_pseudocount,
+    Common, Engine, PyHiddenMarkovModel, distributions, dummy_emissions, extract_start_transition,
+    set_pseudocount,
 };
 use crate::invalid;
 
@@ -806,45 +807,77 @@ crate::hmm::sequence_model_methods!(
                 slf.emissions.clone(),
                 slf.durations.clone(),
             );
+            let ip = opts.init_params;
+            let need_template_init = (!ip.start && start.is_none())
+                || (!ip.transition && transition.is_none())
+                || (!ip.emission && emissions.is_none())
+                || (!ip.duration && durations.is_none());
             let (model, report) = py
                 .detach(|| -> VResult<_> {
                     let clamps = inp.clamps.as_deref();
-                    let mut stream = Stream::new(c.seed, &[tag::INIT, 0]);
-                    let mut m = Hsmm::initialize(
-                        c.n_states,
-                        &family,
-                        dfam,
-                        &inp.seqs,
-                        clamps,
-                        &opts.priors,
-                        &max_duration,
-                        &mut stream,
-                    )?;
-                    match emissions {
-                        Some(e) => m.emissions = e,
-                        None => set_pseudocount(&mut m.emissions, c.pseudocount),
-                    }
-                    match durations {
-                        Some(d) => m.durations = d,
-                        None => {
-                            for d in &mut m.durations {
-                                d.pseudocount = c.pseudocount;
+                    let mut m = if need_template_init {
+                        let mut stream = Stream::new(c.seed, &[tag::INIT, 0]);
+                        let mut m = Hsmm::initialize(
+                            c.n_states,
+                            &family,
+                            dfam,
+                            &inp.seqs,
+                            clamps,
+                            &opts.priors,
+                            &max_duration,
+                            &mut stream,
+                        )?;
+                        match emissions {
+                            Some(e) => m.emissions = e,
+                            None => set_pseudocount(&mut m.emissions, c.pseudocount),
+                        }
+                        match durations {
+                            Some(d) => m.durations = d,
+                            None => {
+                                for d in &mut m.durations {
+                                    d.pseudocount = c.pseudocount;
+                                }
                             }
                         }
-                    }
-                    if let Some(s) = start {
-                        m.start = s;
-                    }
-                    if let Some(t) = transition {
-                        m.transition = t;
-                    }
-                    let mut m = Hsmm::new(
-                        m.start,
-                        m.transition,
-                        m.durations,
-                        m.emissions,
-                        m.max_duration,
-                    )?;
+                        if let Some(s) = start {
+                            m.start = s;
+                        }
+                        if let Some(t) = transition {
+                            m.transition = t;
+                        }
+                        Hsmm::new(
+                            m.start,
+                            m.transition,
+                            m.durations,
+                            m.emissions,
+                            m.max_duration,
+                        )?
+                    } else {
+                        let k = c.n_states;
+                        let d = inp.seqs.first().map_or(1, |s| s.d).max(1);
+                        let s = start.unwrap_or_else(|| vec![1.0 / k as f64; k]);
+                        let t = transition.unwrap_or_else(|| {
+                            if k == 1 {
+                                Mat::zeros(1, 1)
+                            } else {
+                                Mat::from_fn(k, k, |i, j| {
+                                    if i == j { 0.0 } else { 1.0 / (k - 1) as f64 }
+                                })
+                            }
+                        });
+                        let e = emissions
+                            .unwrap_or_else(|| dummy_emissions(k, &family, d, c.pseudocount));
+                        let dur = durations.unwrap_or_else(|| {
+                            (0..k)
+                                .map(|_| DurationDist {
+                                    law: Duration::Geometric { p: 0.5 },
+                                    frozen: false,
+                                    pseudocount: c.pseudocount,
+                                })
+                                .collect()
+                        });
+                        Hsmm::new(s, t, dur, e, max_duration)?
+                    };
                     let report = m.fit(&family, dfam, &inp.seqs, clamps, &opts)?;
                     Ok((m, report))
                 })

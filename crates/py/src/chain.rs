@@ -4,15 +4,18 @@
 use numpy::{PyArray1, PyArray2, PyArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use transiograms_chain::{
     FitOptions, Hard, Kind, MarkovChain, Method, Simulated, Start, Target, TestResult,
 };
+use transiograms_core::numerics::PreparedRate;
 use transiograms_core::{Code, Direction, EmptyRow, RateMatrix, SequenceSet, TransitionMatrix};
 
 use crate::args::{
-    codes, direction, floats, hole_ids, mat, mat2, opt_floats, opt_map, opt_mat, parse_enum,
-    scalar_or_floats, sequence_set_step, to_rust, try_stack_mats, vec1, vec1_i64,
+    array_1d_len_hint, check_stack_mats_memory, codes, direction, floats, hole_ids, mat, mat2,
+    opt_floats, opt_map, opt_mat, parse_enum, scalar_or_floats, sequence_set_step, to_rust,
+    try_stack_mats_flat, vec1, vec1_i64,
 };
 use crate::core::{json, unjson};
 use crate::invalid;
@@ -344,7 +347,10 @@ impl PyMarkovChain {
 fn codes2<'py>(py: Python<'py>, rows: &[Vec<Code>]) -> PyResult<Bound<'py, PyAny>> {
     let n = rows.len();
     let m = rows.first().map_or(0, Vec::len);
-    let flat: Vec<i64> = rows.iter().flatten().map(|&c| c as i64).collect();
+    let mut flat = Vec::with_capacity(n * m);
+    for row in rows {
+        flat.extend(row.iter().map(|&c| c as i64));
+    }
     Ok(PyArray1::from_vec(py, flat).reshape([n, m])?.into_any())
 }
 
@@ -580,15 +586,68 @@ py_class_impl! {
             h: &Bound<'py, PyAny>,
         ) -> PyResult<Bound<'py, PyAny>> {
             let c = self.fitted()?;
+            let k = c.k();
+            if let Some(n) = array_1d_len_hint(h) {
+                check_stack_mats_memory(n, k, "transition_at output")?;
+            }
             let (hs, scalar) = scalar_or_floats(h, "h")?;
             if scalar {
                 let t = c.transition_at(hs[0]).map_err(to_rust)?;
                 return Ok(mat2(py, t.matrix()).into_any());
             }
-            Ok(try_stack_mats(py, hs.len(), c.k(), "transition_at output", |i| {
-                Ok(c.transition_at(hs[i]).map_err(to_rust)?.matrix().clone())
-            })?
-            .into_any())
+            Ok(
+                try_stack_mats_flat(py, hs.len(), k, "transition_at output", |out| {
+                    let prepared = c
+                        .generator
+                        .as_ref()
+                        .map(|q| PreparedRate::from_rate_matrix(q.matrix()));
+                    let kk = k * k;
+                    let eval_one = |lag: f64, dst: &mut [f64]| -> transiograms_core::Result<()> {
+                        transiograms_core::error::check_non_negative(lag, "h")?;
+                        if let Kind::Fixed { step } = c.kind {
+                            let n = (lag / step).round();
+                            if n <= u64::MAX as f64 && (lag - n * step).abs() <= 1e-9 * step {
+                                let mut m = c.transition.power(n as u64);
+                                m.iter_mut().for_each(|v| *v = v.clamp(0.0, 1.0));
+                                transiograms_core::matrix::normalise_rows(&mut m);
+                                let col = m.as_slice();
+                                for j in 0..k {
+                                    let src = &col[j * k..(j + 1) * k];
+                                    for i in 0..k {
+                                        dst[i * k + j] = src[i];
+                                    }
+                                }
+                                return Ok(());
+                            }
+                        }
+                        match &prepared {
+                            Some(pr) => {
+                                pr.eval_into(lag, dst);
+                                Ok(())
+                            }
+                            None => match c.kind {
+                                Kind::Fixed { step } => transiograms_core::invalid(format!(
+                                    "this fixed chain has no generator: h must be a multiple of the step {step}, got {lag}"
+                                )),
+                                _ => transiograms_core::invalid(
+                                    "this chain has no generator: build it with mean lengths",
+                                ),
+                            },
+                        }
+                    };
+                    if hs.len() >= 64 {
+                        out.par_chunks_exact_mut(kk)
+                            .zip(hs.par_iter())
+                            .try_for_each(|(dst, &lag)| eval_one(lag, dst))
+                    } else {
+                        for (dst, &lag) in out.chunks_exact_mut(kk).zip(&hs) {
+                            eval_one(lag, dst)?;
+                        }
+                        Ok(())
+                    }
+                })?
+                .into_any(),
+            )
         }
 
         /// Test of the counts against independence (quasi-independence for embedded chains).
@@ -888,13 +947,16 @@ fn beds_dict<'py>(
     py: Python<'py>,
     beds: &[(Vec<f64>, Vec<f64>, Vec<Code>)],
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (mut r, mut f, mut t, mut c): (Vec<i64>, Vec<f64>, Vec<f64>, Vec<i64>) =
-        (vec![], vec![], vec![], vec![]);
+    let total: usize = beds.iter().map(|(_, _, codes)| codes.len()).sum();
+    let mut r = Vec::with_capacity(total);
+    let mut f = Vec::with_capacity(total);
+    let mut t = Vec::with_capacity(total);
+    let mut c = Vec::with_capacity(total);
     for (i, (from, to, codes)) in beds.iter().enumerate() {
         r.extend(std::iter::repeat_n(i as i64, codes.len()));
-        f.extend(from);
-        t.extend(to);
-        c.extend(codes.iter().map(|&c| c as i64));
+        f.extend_from_slice(from);
+        t.extend_from_slice(to);
+        c.extend(codes.iter().map(|&code| code as i64));
     }
     Ok(py_dict!(
         py,
@@ -1001,7 +1063,7 @@ py_class_impl! {
             code: usize,
         ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
             self.check(code)?;
-            let (t, s) = self.0.survival(code as Code);
+            let (t, s) = py.detach(|| self.0.survival(code as Code));
             Ok((vec1(py, t), vec1(py, s)))
         }
 
@@ -1420,6 +1482,7 @@ fn homogeneity_test<'py>(
 #[pyo3(signature = (codes, *, direction="up", holes=None, from_=None, to=None, depth=None, step=None, gap=1e-6, categories=None, data=None))]
 #[allow(clippy::too_many_arguments)]
 fn sojourn<'py>(
+    py: Python<'py>,
     codes: Bound<'py, PyAny>,
     direction: &str,
     holes: Option<Bound<'py, PyAny>>,
@@ -1431,14 +1494,13 @@ fn sojourn<'py>(
     categories: Option<Bound<'py, PyAny>>,
     data: Option<Bound<'py, PyAny>>,
 ) -> PyResult<PySojourn> {
+    let dir = self::direction(direction)?;
     let (seqs, _) = sequence_set_step(seq_args!(
         codes, holes, from_, to, depth, step, gap, categories, data
     ))?;
-    Ok(PySojourn(transiograms_chain::sojourn(
-        &seqs,
-        self::direction(direction)?,
-        gap,
-    )))
+    Ok(PySojourn(
+        py.detach(|| transiograms_chain::sojourn(&seqs, dir, gap)),
+    ))
 }
 
 pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
