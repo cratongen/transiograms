@@ -173,7 +173,6 @@ impl TransitionModel {
             }
             _ => {}
         }
-        let inv_len = 1.0 / length;
         let mut rev: [Option<RateMatrix>; 3] = [None, None, None];
         for &v in &active[..n_active] {
             if hp[v] < 0.0 {
@@ -190,7 +189,7 @@ impl TransitionModel {
         let mut partial = Mat::zeros(k, k);
         if n_active == 2 {
             let (v0, v1) = (active[0], active[1]);
-            let (c0, c1) = (hp[v0].abs() * inv_len, hp[v1].abs() * inv_len);
+            let (c0, c1) = (hp[v0].abs() / length, hp[v1].abs() / length);
             let (m0, m1) = (mat_of(v0), mat_of(v1));
             for j in 0..k {
                 if j == q {
@@ -208,9 +207,9 @@ impl TransitionModel {
             }
         } else {
             let (c0, c1, c2) = (
-                hp[0].abs() * inv_len,
-                hp[1].abs() * inv_len,
-                hp[2].abs() * inv_len,
+                hp[0].abs() / length,
+                hp[1].abs() / length,
+                hp[2].abs() / length,
             );
             let (m0, m1, m2) = (mat_of(0), mat_of(1), mat_of(2));
             for j in 0..k {
@@ -283,7 +282,6 @@ impl TransitionModel {
             k,
             background: self.background,
             axes,
-            inv_p_bg: 1.0 / self.proportions[self.background],
             proportions: self.proportions.clone(),
             pos_rm,
             neg_rm,
@@ -338,7 +336,6 @@ pub struct PreparedModel {
     k: usize,
     background: usize,
     axes: [[f64; 3]; 3],
-    inv_p_bg: f64,
     proportions: Vec<f64>,
     pos_rm: [Vec<f64>; 3],
     neg_rm: [Vec<f64>; 3],
@@ -419,13 +416,12 @@ impl PreparedModel {
             _ => {}
         }
 
-        let inv_len = 1.0 / length;
         let q = self.background;
         let mut scale = 0.0f64;
 
         if n_active == 2 {
             let (v0, v1) = (active[0], active[1]);
-            let (c0, c1) = (hp[v0].abs() * inv_len, hp[v1].abs() * inv_len);
+            let (c0, c1) = (hp[v0].abs() / length, hp[v1].abs() / length);
             let (r0, r1) = (self.axis_rm(v0, hp[v0]), self.axis_rm(v1, hp[v1]));
             for i in 0..k {
                 if i == q {
@@ -446,9 +442,9 @@ impl PreparedModel {
             }
         } else {
             let (c0, c1, c2) = (
-                hp[0].abs() * inv_len,
-                hp[1].abs() * inv_len,
-                hp[2].abs() * inv_len,
+                hp[0].abs() / length,
+                hp[1].abs() / length,
+                hp[2].abs() / length,
             );
             let (r0, r1, r2) = (
                 self.axis_rm(0, hp[0]),
@@ -508,7 +504,7 @@ impl PreparedModel {
                     sum += pi * q_rm[i * k + j];
                 }
             }
-            let v = -sum * self.inv_p_bg;
+            let v = -sum / p[q];
             if !(v >= tol_neg && v.is_finite()) {
                 return invalid(format!(
                     "interpolated rates along {h:?}: rates incompatible with proportions: entry ({q}, {j}) = {v}"
@@ -584,7 +580,6 @@ impl PreparedModel {
             _ => {}
         }
 
-        let inv_len = 1.0 / length;
         let q = self.background;
         let p = &self.proportions;
 
@@ -593,13 +588,13 @@ impl PreparedModel {
             let idx = i0 * 2 + i0;
             let s = if n_active == 2 {
                 let (v0, v1) = (active[0], active[1]);
-                let a = hp[v0].abs() * inv_len * self.axis_rm(v0, hp[v0])[idx];
-                let b = hp[v1].abs() * inv_len * self.axis_rm(v1, hp[v1])[idx];
+                let a = (hp[v0].abs() / length) * self.axis_rm(v0, hp[v0])[idx];
+                let b = (hp[v1].abs() / length) * self.axis_rm(v1, hp[v1])[idx];
                 (a * a + b * b).sqrt()
             } else {
-                let a = hp[0].abs() * inv_len * self.axis_rm(0, hp[0])[idx];
-                let b = hp[1].abs() * inv_len * self.axis_rm(1, hp[1])[idx];
-                let d = hp[2].abs() * inv_len * self.axis_rm(2, hp[2])[idx];
+                let a = (hp[0].abs() / length) * self.axis_rm(0, hp[0])[idx];
+                let b = (hp[1].abs() / length) * self.axis_rm(1, hp[1])[idx];
+                let d = (hp[2].abs() / length) * self.axis_rm(2, hp[2])[idx];
                 (a * a + b * b + d * d).sqrt()
             };
             if !(s > 0.0 && s.is_finite()) {
@@ -607,34 +602,40 @@ impl PreparedModel {
                     "interpolated rates along {h:?}: non-positive diagonal rate"
                 ));
             }
-            let r_qq = -p[i0] * s * self.inv_p_bg;
+            let r_qq = -p[i0] * s / p[q];
             if !(r_qq < 0.0 && r_qq.is_finite()) {
                 return invalid(format!(
                     "interpolated rates along {h:?}: background diagonal rate {r_qq} must be negative"
                 ));
             }
-            let trace = -s + r_qq;
+            let trace = if q == 0 { r_qq - s } else { -s + r_qq };
             return Ok((length * trace).exp());
         }
 
         let mut row_q_stack = [0.0f64; 8];
         let mut col_p_stack = [0.0f64; 8];
+        let mut diag_stack = [0.0f64; 8];
         let mut row_q_vec;
         let mut col_p_vec;
-        let (row_q_cand, col_p_sum): (&mut [f64], &mut [f64]) = if k <= 8 {
-            (&mut row_q_stack[..k], &mut col_p_stack[..k])
+        let mut diag_vec;
+        let (row_q_cand, col_p_sum, diag): (&mut [f64], &mut [f64], &mut [f64]) = if k <= 8 {
+            (
+                &mut row_q_stack[..k],
+                &mut col_p_stack[..k],
+                &mut diag_stack[..k],
+            )
         } else {
             row_q_vec = vec![0.0f64; k];
             col_p_vec = vec![0.0f64; k];
-            (&mut row_q_vec, &mut col_p_vec)
+            diag_vec = vec![0.0f64; k];
+            (&mut row_q_vec, &mut col_p_vec, &mut diag_vec)
         };
 
         let mut scale = 0.0f64;
-        let mut trace_non_q = 0.0f64;
 
         if n_active == 2 {
             let (v0, v1) = (active[0], active[1]);
-            let (c0, c1) = (hp[v0].abs() * inv_len, hp[v1].abs() * inv_len);
+            let (c0, c1) = (hp[v0].abs() / length, hp[v1].abs() / length);
             let (r0, r1) = (self.axis_rm(v0, hp[v0]), self.axis_rm(v1, hp[v1]));
             for i in 0..k {
                 if i == q {
@@ -658,7 +659,7 @@ impl PreparedModel {
                                 "interpolated rates along {h:?}: rate matrix diagonal ({i}, {i}) must be negative"
                             ));
                         }
-                        trace_non_q -= s;
+                        diag[i] = -s;
                         -s
                     } else {
                         s
@@ -670,9 +671,9 @@ impl PreparedModel {
             }
         } else {
             let (c0, c1, c2) = (
-                hp[0].abs() * inv_len,
-                hp[1].abs() * inv_len,
-                hp[2].abs() * inv_len,
+                hp[0].abs() / length,
+                hp[1].abs() / length,
+                hp[2].abs() / length,
             );
             let (r0, r1, r2) = (
                 self.axis_rm(0, hp[0]),
@@ -702,7 +703,7 @@ impl PreparedModel {
                                 "interpolated rates along {h:?}: rate matrix diagonal ({i}, {i}) must be negative"
                             ));
                         }
-                        trace_non_q -= s;
+                        diag[i] = -s;
                         -s
                     } else {
                         s
@@ -727,7 +728,7 @@ impl PreparedModel {
             if j == q {
                 continue;
             }
-            let v = -s * self.inv_p_bg;
+            let v = -s / p[q];
             if !(v >= tol_neg && v.is_finite()) {
                 return invalid(format!(
                     "interpolated rates along {h:?}: rates incompatible with proportions: entry ({q}, {j}) = {v}"
@@ -740,7 +741,11 @@ impl PreparedModel {
                 "interpolated rates along {h:?}: rate matrix diagonal ({q}, {q}) = {r_qq} must be negative"
             ));
         }
-        let trace = trace_non_q + r_qq;
+        diag[q] = r_qq;
+        let mut trace = 0.0;
+        for &d_ii in diag.iter() {
+            trace += d_ii;
+        }
         Ok((length * trace / (k - 1) as f64).exp())
     }
 

@@ -1463,6 +1463,65 @@ pub fn quasi_independence(rows: &[f64], cols: &[f64], tol: f64, max_iter: usize)
         }
     }
 
+    let tol_abs = tol * total;
+
+    // For tiny m <= 4, run stack-allocated full-matrix IPF (zero heap allocs, < 1 us) to match
+    // the exact floating-point trajectory of full-matrix IPF; for m > 4, use O(I * m + m^2)
+    // factored IPF.
+    if m <= 4 {
+        let mut e = [0.0f64; 16];
+        for i in 0..m {
+            for j in 0..m {
+                if i != j && rows[i] > 0.0 && cols[j] > 0.0 {
+                    e[j * m + i] = 1.0;
+                }
+            }
+        }
+        for _ in 0..max_iter {
+            for i in 0..m {
+                let mut s = 0.0;
+                for j in 0..m {
+                    s += e[j * m + i];
+                }
+                if s > 0.0 {
+                    let scale = rows[i] / s;
+                    for j in 0..m {
+                        e[j * m + i] *= scale;
+                    }
+                }
+            }
+            for j in 0..m {
+                let col = &mut e[j * m..(j + 1) * m];
+                let s: f64 = col.iter().sum();
+                if s > 0.0 {
+                    let scale = cols[j] / s;
+                    for v in col.iter_mut() {
+                        *v *= scale;
+                    }
+                }
+            }
+            let mut row_gap = 0.0f64;
+            for i in 0..m {
+                let mut s = 0.0;
+                for j in 0..m {
+                    s += e[j * m + i];
+                }
+                row_gap = row_gap.max((s - rows[i]).abs());
+            }
+            let mut col_gap = 0.0f64;
+            for j in 0..m {
+                let s: f64 = e[j * m..(j + 1) * m].iter().sum();
+                col_gap = col_gap.max((s - cols[j]).abs());
+            }
+            if row_gap.max(col_gap) <= tol_abs {
+                return Ok(Mat::from_column_slice(m, m, &e[..m * m]));
+            }
+        }
+        return convergence(format!(
+            "quasi-independence fitting did not converge in {max_iter} iterations"
+        ));
+    }
+
     let mut a: Vec<f64> = rows
         .iter()
         .map(|&r| if r > 0.0 { 1.0 } else { 0.0 })
@@ -1471,7 +1530,6 @@ pub fn quasi_independence(rows: &[f64], cols: &[f64], tol: f64, max_iter: usize)
         .iter()
         .map(|&c| if c > 0.0 { 1.0 } else { 0.0 })
         .collect();
-    let tol_abs = tol * total;
 
     for _ in 0..max_iter {
         let sb: f64 = b.iter().sum();
