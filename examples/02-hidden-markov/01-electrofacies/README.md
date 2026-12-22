@@ -119,8 +119,8 @@ print("log-likelihood gap:", abs(hmm.score(short) - ll))
 ```
 
 ```text
-same path: True log-probability gap: 7.105427357601002e-15
-log-likelihood gap: 7.105427357601002e-15
+same path: True log-probability gap: 3.552713678800501e-15
+log-likelihood gap: 3.552713678800501e-15
 ```
 
 Full script: [`example_02_01.py`](example_02_01.py)

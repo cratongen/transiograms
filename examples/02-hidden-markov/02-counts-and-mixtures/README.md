@@ -201,7 +201,7 @@ print(
 ```
 
 ```text
-819 characters; equal: True ; score gap: 0.0
+823 characters; equal: True ; score gap: 0.0
 ```
 
 Full script: [`example_02_02.py`](example_02_02.py)

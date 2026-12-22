@@ -67,7 +67,7 @@ print("same Viterbi path:", all(np.array_equal(a, b) for a, b in zip(same.predic
 ```
 
 ```text
-log-likelihood gap: 2.7284841053187847e-12
+log-likelihood gap: 9.094947017729282e-13
 same Viterbi path: True
 ```
 
