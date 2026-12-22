@@ -19,13 +19,15 @@ holes = [d["HOLE_ID"] == h for h in np.unique(d["HOLE_ID"])]
 sequences = [np.column_stack([d["GR"][m], d["RHOB"][m]]) for m in holes]
 hsmm = tg.HiddenSemiMarkovModel(3, duration="negative_binomial", max_duration=150, n_init=3, seed=0)
 hsmm.fit(sequences)
-print("mean thickness (samples):", [round(law.mean(150), 1) for law in hsmm.durations])
-print("truncated mass:", np.array2string(hsmm.truncated_mass, precision=1))
+means = [law.mean(150) for law in hsmm.durations]
+order = np.argsort(means)
+print("mean thickness (samples):", [round(means[i], 1) for i in order])
+print("truncated mass:", np.array2string(hsmm.truncated_mass[order], precision=1))
 ```
 
 ```text
-mean thickness (samples): [21.8, 20.4, 16.3]
-truncated mass: [3.4e-05 4.9e-04 1.5e-04]
+mean thickness (samples): [16.3, 20.4, 21.8]
+truncated mass: [1.5e-04 4.9e-04 3.4e-05]
 ```
 
 The transition matrix has a zero diagonal: a state ends when its duration runs out. The first and

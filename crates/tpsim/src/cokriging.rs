@@ -12,16 +12,10 @@ const PREDICT_BLOCK: usize = 1024;
 const CACHE_SLOTS_SMALL_K: usize = 256;
 const CACHE_SLOTS_LARGE_K: usize = 64;
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn has_avx2_fma() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
 }
 
 /// Reverses row-major `T(h)` into row-major `T(-h) = D^-1 T(h)^T D` with renormalised rows.
@@ -165,6 +159,7 @@ pub(crate) struct CokrigingWorkspace {
     hager_z: Vec<f64>,
     col_sums: Vec<f64>,
     cache: OutOfTableCache,
+    #[cfg(target_arch = "x86_64")]
     use_avx2_fma: bool,
 }
 
@@ -191,6 +186,7 @@ impl CokrigingWorkspace {
             hager_z: vec![0.0; m_max],
             col_sums: vec![0.0; m_max],
             cache: OutOfTableCache::new(k),
+            #[cfg(target_arch = "x86_64")]
             use_avx2_fma: has_avx2_fma(),
         }
     }
@@ -224,19 +220,15 @@ impl CokrigingWorkspace {
     /// guard, falling back to truncated SVD whenever the system is singular, near-singular, or
     /// close to the `svd_cutoff` threshold.
     fn solve_transpose(&mut self, m: usize, svd_cutoff: f64) -> Result<()> {
+        #[cfg(target_arch = "x86_64")]
         let ok = if self.use_avx2_fma {
-            #[cfg(target_arch = "x86_64")]
-            {
-                // SAFETY: `self.use_avx2_fma` was checked via `is_x86_feature_detected!`.
-                unsafe { self.try_lu_solve_avx2_fma(m, svd_cutoff) }
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                self.try_lu_solve_scalar(m, svd_cutoff)
-            }
+            // SAFETY: `self.use_avx2_fma` was checked via `is_x86_feature_detected!`.
+            unsafe { self.try_lu_solve_avx2_fma(m, svd_cutoff) }
         } else {
             self.try_lu_solve_scalar(m, svd_cutoff)
         };
+        #[cfg(not(target_arch = "x86_64"))]
+        let ok = self.try_lu_solve_scalar(m, svd_cutoff);
         if ok {
             return Ok(());
         }
@@ -1319,7 +1311,10 @@ mod tests {
         let mut rng = Stream::new(123, &[0]);
         let mut ws_fast = CokrigingWorkspace::new(12, 3);
         let mut ws_scalar = CokrigingWorkspace::new(12, 3);
-        ws_scalar.use_avx2_fma = false;
+        #[cfg(target_arch = "x86_64")]
+        {
+            ws_scalar.use_avx2_fma = false;
+        }
 
         let sub = |a: [i64; 3], b: [i64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
         for n in 1..=12usize {

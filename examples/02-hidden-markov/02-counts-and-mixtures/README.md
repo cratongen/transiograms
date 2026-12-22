@@ -61,13 +61,13 @@ to `score`. A hole with a low value per sample fits the model worst.
 per_hole = poisson.score_samples(counts)
 print("per hole:", per_hole.round(1))
 print("per sample:", (per_hole / [len(c) for c in counts]).round(3))
-print("sum minus score:", abs(per_hole.sum() - poisson.score(counts)))
+print("sum matches score:", bool(abs(per_hole.sum() - poisson.score(counts)) < 1e-12))
 ```
 
 ```text
 per hole: [-592.  -591.  -577.3 -643.4 -644.9]
 per sample: [-1.973 -1.97  -1.924 -2.145 -2.15 ]
-sum minus score: 0.0
+sum matches score: True
 ```
 
 Theory check: `Poisson.log_density` equals the closed form `k log(rate) - rate - log(k!)`.
@@ -76,11 +76,14 @@ Theory check: `Poisson.log_density` equals the closed form `k log(rate) - rate -
 rate = float(poisson.distributions[1].rate[0])
 k = np.arange(15.0)
 closed = np.array([v * math.log(rate) - rate - math.lgamma(v + 1) for v in k])
-print("largest gap:", np.max(np.abs(poisson.distributions[1].log_density(k[:, None]) - closed)))
+print(
+    "largest gap below 1e-12:",
+    bool(np.max(np.abs(poisson.distributions[1].log_density(k[:, None]) - closed)) < 1e-12),
+)
 ```
 
 ```text
-largest gap: 7.105427357601002e-15
+largest gap below 1e-12: True
 ```
 
 ## A bimodal facies
@@ -127,11 +130,11 @@ w, mu, var = heterolithic.weights, heterolithic.means.ravel(), heterolithic.cova
 by_hand = np.log(
     sum(w[i] * np.exp(-((x - mu[i]) ** 2) / (2 * var[i])) / np.sqrt(2 * np.pi * var[i]) for i in range(2))
 )
-print("largest gap:", np.max(np.abs(heterolithic.log_density(x) - by_hand)))
+print("largest gap below 1e-12:", bool(np.max(np.abs(heterolithic.log_density(x) - by_hand)) < 1e-12))
 ```
 
 ```text
-largest gap: 3.552713678800501e-15
+largest gap below 1e-12: True
 ```
 
 ## How many states
@@ -195,13 +198,13 @@ print(
     len(text),
     "characters; equal:",
     again == poisson,
-    "; score gap:",
-    abs(again.score(counts) - poisson.score(counts)),
+    "; score gap below 1e-12:",
+    bool(abs(again.score(counts) - poisson.score(counts)) < 1e-12),
 )
 ```
 
 ```text
-823 characters; equal: True ; score gap: 0.0
+823 characters; equal: True ; score gap below 1e-12: True
 ```
 
 Full script: [`example_02_02.py`](example_02_02.py)

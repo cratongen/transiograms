@@ -18,6 +18,7 @@ concurrency:
 env:
   MISE_YES: "1"
   CARGO_TERM_COLOR: always
+  PYTHONUTF8: "1"
 
 jobs:
   lint:

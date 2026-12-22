@@ -52,7 +52,7 @@ print(f"Viterbi agrees with the true states on {agree:.1%} of samples")
 per_hole = poisson.score_samples(counts)
 print("per hole:", per_hole.round(1))
 print("per sample:", (per_hole / [len(c) for c in counts]).round(3))
-print("sum minus score:", abs(per_hole.sum() - poisson.score(counts)))
+print("sum matches score:", bool(abs(per_hole.sum() - poisson.score(counts)) < 1e-12))
 
 # %% [markdown]
 # Theory check: `Poisson.log_density` equals the closed form `k log(rate) - rate - log(k!)`.
@@ -61,7 +61,10 @@ print("sum minus score:", abs(per_hole.sum() - poisson.score(counts)))
 rate = float(poisson.distributions[1].rate[0])
 k = np.arange(15.0)
 closed = np.array([v * math.log(rate) - rate - math.lgamma(v + 1) for v in k])
-print("largest gap:", np.max(np.abs(poisson.distributions[1].log_density(k[:, None]) - closed)))
+print(
+    "largest gap below 1e-12:",
+    bool(np.max(np.abs(poisson.distributions[1].log_density(k[:, None]) - closed)) < 1e-12),
+)
 
 # %% [markdown]
 # ## A bimodal facies
@@ -104,7 +107,7 @@ w, mu, var = heterolithic.weights, heterolithic.means.ravel(), heterolithic.cova
 by_hand = np.log(
     sum(w[i] * np.exp(-((x - mu[i]) ** 2) / (2 * var[i])) / np.sqrt(2 * np.pi * var[i]) for i in range(2))
 )
-print("largest gap:", np.max(np.abs(heterolithic.log_density(x) - by_hand)))
+print("largest gap below 1e-12:", bool(np.max(np.abs(heterolithic.log_density(x) - by_hand)) < 1e-12))
 
 # %% [markdown]
 # ## How many states
@@ -158,6 +161,6 @@ print(
     len(text),
     "characters; equal:",
     again == poisson,
-    "; score gap:",
-    abs(again.score(counts) - poisson.score(counts)),
+    "; score gap below 1e-12:",
+    bool(abs(again.score(counts) - poisson.score(counts)) < 1e-12),
 )

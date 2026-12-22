@@ -65,5 +65,8 @@ fig.savefig("matrices.png")
 
 # %%
 nu, length = chain.bed_frequencies, chain.mean_lengths
-print(np.abs(chain.proportions - nu * length / np.sum(nu * length)).max())
+print(
+    "proportion identity holds:",
+    bool(np.abs(chain.proportions - nu * length / np.sum(nu * length)).max() < 1e-12),
+)
 print("rows sum to 1:", np.allclose(chain.transition_matrix.sum(axis=1), 1.0, atol=1e-12))

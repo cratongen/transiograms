@@ -7,12 +7,9 @@ dependencies beyond NumPy, pytest, and optional matplotlib (for ``tg.plot`` regr
 import json
 import math
 
-import matplotlib
 import numpy as np
 import pytest
 import transiograms as tg
-
-matplotlib.use("Agg")
 
 COMMON_KEYS = {"protocol", "kind", "columns", "units", "categories", "crs", "length_unit"}
 
@@ -31,7 +28,10 @@ def run_property(check, *, trials: int = 30, seed: int = 20261221) -> None:
 @pytest.fixture(autouse=True)
 def _close_figures():
     yield
-    import matplotlib.pyplot as plt
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return
 
     plt.close("all")
 
@@ -681,6 +681,8 @@ def test_minetypes_protocol_invariants():
 
 def test_python_helpers_regressions_strip_log_selection_quasi_independence():
     """CE-16: strip_log empty/all-missing, selection all-NaN, quasi_independence checks."""
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     # plot.strip_log: empty and all-missing codes raise InvalidInput

@@ -85,12 +85,15 @@ frequency times mean thickness, normalised.
 
 ```python
 nu, length = chain.bed_frequencies, chain.mean_lengths
-print(np.abs(chain.proportions - nu * length / np.sum(nu * length)).max())
+print(
+    "proportion identity holds:",
+    bool(np.abs(chain.proportions - nu * length / np.sum(nu * length)).max() < 1e-12),
+)
 print("rows sum to 1:", np.allclose(chain.transition_matrix.sum(axis=1), 1.0, atol=1e-12))
 ```
 
 ```text
-5.551115123125783e-17
+proportion identity holds: True
 rows sum to 1: True
 ```
 

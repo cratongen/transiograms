@@ -6,12 +6,9 @@ import math
 import warnings
 from pathlib import Path
 
-import matplotlib
 import numpy as np
 import pytest
 import transiograms as tg
-
-matplotlib.use("Agg")
 
 COMMON_KEYS = {"protocol", "kind", "columns", "units", "categories", "crs", "length_unit"}
 
@@ -28,7 +25,10 @@ def run_property(check, *, trials: int = 40, seed: int = 20260401) -> None:
 @pytest.fixture(autouse=True)
 def _close_figures():
     yield
-    import matplotlib.pyplot as plt
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return
 
     plt.close("all")
 
@@ -327,6 +327,8 @@ def test_out_of_range_seeds_raise_invalid_input_not_overflow():
 # 4c. Commit b1913cf — fix(py): name the cause for short categories in plots
 def test_short_categories_raise_invalid_input_in_plots():
     """Commit b1913cf: Categories shorter than k raise InvalidInput before matplotlib."""
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     def check(rng: np.random.Generator, _trial: int) -> None:
@@ -499,6 +501,8 @@ def test_pseudocounts_survive_multi_restart_hmm_and_hsmm():
 # 8. Commit 2a40f79 — fix(plot): put the strip-log legend below the strip
 def test_strip_log_places_legend_below_the_strip():
     """Commit 2a40f79: strip_log anchors the legend below the strip axes."""
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     def check(rng: np.random.Generator, trial: int) -> None:

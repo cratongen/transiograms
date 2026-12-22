@@ -114,13 +114,18 @@ short = x[:8]
 log_b = np.column_stack([g.log_density(short) for g in hmm.distributions])
 ll, path, best, gamma, entropy = tg.checks.brute_force_hmm(hmm.start, hmm.transition, log_b)
 vpath, vlp = hmm.viterbi(short)
-print("same path:", bool(np.array_equal(vpath, path)), "log-probability gap:", abs(vlp[0] - best))
-print("log-likelihood gap:", abs(hmm.score(short) - ll))
+print(
+    "same path:",
+    bool(np.array_equal(vpath, path)),
+    "log-probability gap below 1e-12:",
+    bool(abs(vlp[0] - best) < 1e-12),
+)
+print("log-likelihood gap below 1e-12:", bool(abs(hmm.score(short) - ll) < 1e-12))
 ```
 
 ```text
-same path: True log-probability gap: 3.552713678800501e-15
-log-likelihood gap: 3.552713678800501e-15
+same path: True log-probability gap below 1e-12: True
+log-likelihood gap below 1e-12: True
 ```
 
 Full script: [`example_02_01.py`](example_02_01.py)

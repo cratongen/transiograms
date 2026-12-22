@@ -62,12 +62,12 @@ A geometric HSMM built from an HMM reproduces it exactly, which is the M3 equiva
 
 ```python
 same = tg.HiddenSemiMarkovModel.from_hmm(hmm, max_duration=400)
-print("log-likelihood gap:", abs(same.score(obs) - hmm.score(obs)))
+print("log-likelihood gap below 1e-10:", bool(abs(same.score(obs) - hmm.score(obs)) < 1e-10))
 print("same Viterbi path:", all(np.array_equal(a, b) for a, b in zip(same.predict(obs), hmm.predict(obs))))
 ```
 
 ```text
-log-likelihood gap: 9.094947017729282e-13
+log-likelihood gap below 1e-10: True
 same Viterbi path: True
 ```
 
