@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"
@@ -21,13 +21,13 @@ pyo3 = { version = "0.29", features = ["abi3-py311"] }
 numpy = "0.29"
 proptest = "1"
 criterion = "0.8"
-transiograms-core = { version = "0.1.0", path = "crates/core" }
-transiograms-chain = { version = "0.1.0", path = "crates/chain" }
-transiograms-hmm = { version = "0.1.0", path = "crates/hmm" }
-transiograms-hsmm = { version = "0.1.0", path = "crates/hsmm" }
-transiograms-transiogram = { version = "0.1.0", path = "crates/transiogram" }
-transiograms-tpsim = { version = "0.1.0", path = "crates/tpsim" }
-transiograms-mcrf = { version = "0.1.0", path = "crates/mcrf" }
+transiograms-core = { version = "0.2.0", path = "crates/core" }
+transiograms-chain = { version = "0.2.0", path = "crates/chain" }
+transiograms-hmm = { version = "0.2.0", path = "crates/hmm" }
+transiograms-hsmm = { version = "0.2.0", path = "crates/hsmm" }
+transiograms-transiogram = { version = "0.2.0", path = "crates/transiogram" }
+transiograms-tpsim = { version = "0.2.0", path = "crates/tpsim" }
+transiograms-mcrf = { version = "0.2.0", path = "crates/mcrf" }
 
 [workspace.lints.clippy]
 needless_range_loop = "allow"

@@ -1378,28 +1378,28 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 MIT License (MIT)
 
 Used by:
-  transiograms-chain 0.1.0
+  transiograms-chain 0.2.0
     authors: 
     source: https://github.com/cratongen/transiograms
-  transiograms-core 0.1.0
+  transiograms-core 0.2.0
     authors: 
     source: https://github.com/cratongen/transiograms
-  transiograms-hmm 0.1.0
+  transiograms-hmm 0.2.0
     authors: 
     source: https://github.com/cratongen/transiograms
-  transiograms-hsmm 0.1.0
+  transiograms-hsmm 0.2.0
     authors: 
     source: https://github.com/cratongen/transiograms
-  transiograms-mcrf 0.1.0
+  transiograms-mcrf 0.2.0
     authors: 
     source: https://github.com/cratongen/transiograms
-  transiograms-py 0.1.0
+  transiograms-py 0.2.0
     authors: 
     source: https://github.com/cratongen/transiograms
-  transiograms-tpsim 0.1.0
+  transiograms-tpsim 0.2.0
     authors: 
     source: https://github.com/cratongen/transiograms
-  transiograms-transiogram 0.1.0
+  transiograms-transiogram 0.2.0
     authors: 
     source: https://github.com/cratongen/transiograms
   wide 0.7.33

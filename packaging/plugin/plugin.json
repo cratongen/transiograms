@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "transiograms",
   "displayName": "transiograms",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "How to write correct transiograms code: the kinds of object, the calls each one takes, and where to look up a signature in the installed package.",
   "author": { "name": "Gustavo Pretto Scholze" },
   "homepage": "https://cratongen.github.io/transiograms/",

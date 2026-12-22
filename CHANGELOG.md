@@ -3,6 +3,22 @@
 transiograms follows [semantic versioning](https://semver.org/). Each release lists what changed
 for someone who uses the Python package.
 
+## 0.2.0 (2026-12-22)
+
+- Support the `__minetypes__` interchange protocol across sequence and spatial functions
+  (`drillholes`, `intervals`, `composites`, `point_set`, `grid`, `block_model`), with
+  `tg.Categories`, `tg.Grid` and `tg.Realizations` implementing `__minetypes__()`.
+- Ship the agent plugin for Claude Code, Codex/ChatGPT and Antigravity under `packaging/plugin`.
+- Optimize core numerics, Markov chain simulation and tests, HMM/HSMM inference, experimental
+  and modeled transiograms, T-PROGS cokriging and quenching, MCRF conditional evaluation, and
+  Python/NumPy zero-copy and parallel batch paths.
+- Harden numerical and input invariants across Rust and Python and expand property-based tests.
+- Fix cross-platform CI and packaging edge cases: sort HSMM duration summaries and guard
+  rounding residuals in documented examples, defer optional Matplotlib imports in property tests
+  for `musllinux-aarch64`, restrict Linux-only `ulimit` tests in `transiograms-chain`, fix
+  non-x86_64 clippy lints in `transiograms-tpsim`, and enforce UTF-8 encoding in workflows and
+  plugin tests.
+
 ## 0.1.0 (2026-11-21)
 
 First public release.

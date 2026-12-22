@@ -1054,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "transiograms-chain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "nalgebra",
@@ -1067,7 +1067,7 @@ dependencies = [
 
 [[package]]
 name = "transiograms-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nalgebra",
  "proptest",
@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "transiograms-hmm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "nalgebra",
@@ -1092,7 +1092,7 @@ dependencies = [
 
 [[package]]
 name = "transiograms-hsmm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "nalgebra",
@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "transiograms-mcrf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "nalgebra",
@@ -1120,7 +1120,7 @@ dependencies = [
 
 [[package]]
 name = "transiograms-py"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nalgebra",
  "numpy",
@@ -1139,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "transiograms-tpsim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "nalgebra",
@@ -1153,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "transiograms-transiogram"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "nalgebra",
