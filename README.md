@@ -10,7 +10,8 @@
 <p align="center">
   Markov models of geological categories in Rust and Python.<br>
   <a href="https://cratongen.github.io/transiograms/">Docs</a> ·
-  <a href="https://cratongen.github.io/transiograms/examples/01-markov-chains/01-embedded-chains/">Examples</a> ·
+  <a href="https://cratongen.github.io/transiograms/examples/01-markov-chains/">Examples</a> ·
+  <a href="https://cratongen.github.io/transiograms/case-studies/01-borehole-tprogs/">Case studies</a> ·
   <a href="https://cratongen.github.io/transiograms/api/core/">API</a>
 </p>
 
@@ -22,7 +23,7 @@
   <a href="https://github.com/cratongen/transiograms/blob/main/LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-black" alt="License"></a>
 </p>
 
-`transiograms` fits facies and lithology sequences down drillholes with Markov chains, hidden Markov models and hidden semi-Markov models, models 1D and 3D transiograms, and simulates categories on 3D grids with T-PROGS and MCRF.
+Use `transiograms` to fit facies and lithology sequences down drillholes with Markov chains, hidden Markov models, and hidden semi-Markov models. You can also model 1D and 3D transiograms and simulate categories on 3D grids with T-PROGS and MCRF.
 
 ## Install
 
@@ -30,37 +31,13 @@
 pip install transiograms
 ```
 
-Published on PyPI and imported as `transiograms`. Wheels for Linux (glibc and musl, x86_64 and aarch64), macOS (x86_64 and arm64) and Windows (x86_64), Python >= 3.11.
-NumPy is the only runtime dependency; `pip install "transiograms[plot]"` adds Matplotlib for `tg.plot`.
-See the [install page](https://cratongen.github.io/transiograms/install-and-release/) for uv, conda, pixi and source builds.
+Prebuilt `cp311-abi3` wheels ship on PyPI for Linux (glibc and musl, x86_64 and aarch64), macOS (x86_64 and arm64), and Windows (x86_64) on Python 3.11 or newer. NumPy is the only required runtime dependency. Install `pip install "transiograms[plot]"` to enable Matplotlib helpers in `tg.plot`.
 
-## Agent plugin
+Read the [install guide](https://cratongen.github.io/transiograms/install/) for uv, conda, pixi, and source builds.
 
-Without help, a coding agent guesses at transiograms calls. The plugin gives it the library's rules and tells it to
-read each signature from the installed package, so the code it writes matches your version. One plugin serves
-Claude, Codex, ChatGPT and Antigravity.
+## Quick start
 
-In [Claude Code](https://claude.com/claude-code):
-
-```text
-/plugin marketplace add cratongen/transiograms
-/plugin install transiograms@transiograms
-```
-
-In [Codex](https://developers.openai.com/codex), and from there in the ChatGPT desktop app:
-
-```sh
-codex plugin marketplace add cratongen/transiograms
-codex plugin add transiograms@transiograms
-```
-
-In [Antigravity](https://antigravity.google):
-
-```sh
-agy plugin install https://github.com/cratongen/transiograms/tree/main/packaging/plugin
-```
-
-## Examples
+Fit an embedded Markov chain to interval logs, then fit a vertical Markov transiogram model to 25 drillholes:
 
 ```python
 import numpy as np
@@ -89,9 +66,36 @@ vertical mean lengths (m): [9.43 7.4  5.44]
 largest residual: 0.136
 ```
 
-The [examples folder](https://github.com/cratongen/transiograms/tree/main/examples) holds worked pages covering
-Markov chains, hidden and semi-Markov models, transiograms, T-PROGS, MCP/MCRF and `boitata` integration; the
-[docs render them with figures](https://cratongen.github.io/transiograms/examples/01-markov-chains/01-embedded-chains/).
+## Documentation
+
+- [Guide](https://cratongen.github.io/transiograms/guide/markov-chains/) covers Markov chains, hidden and semi-Markov models, transiograms, T-PROGS, MCP/MCRF, and `__minetypes__` protocol exchange with `boitata`.
+- [Examples](https://cratongen.github.io/transiograms/examples/01-markov-chains/) provides six runnable scripts with printed checks and figures.
+- [Case studies](https://cratongen.github.io/transiograms/case-studies/01-borehole-tprogs/) walks through two full categorical geology workflows from borehole data to 3D facies grids.
+- [API reference](https://cratongen.github.io/transiograms/api/core/) documents every public class, method, and function.
+
+## Agent plugin
+
+Install the repository plugin so coding agents inspect `_transiograms.pyi` signatures and docstrings from your installed version instead of guessing calls.
+
+In [Claude Code](https://claude.com/claude-code):
+
+```text
+/plugin marketplace add cratongen/transiograms
+/plugin install transiograms@transiograms
+```
+
+In [Codex](https://developers.openai.com/codex):
+
+```sh
+codex plugin marketplace add cratongen/transiograms
+codex plugin add transiograms@transiograms
+```
+
+In [Antigravity](https://antigravity.google):
+
+```sh
+agy plugin install https://github.com/cratongen/transiograms/tree/main/packaging/plugin
+```
 
 ## License
 

@@ -1,52 +1,40 @@
 # Transiograms
 
-A transiogram `t_ij(h) = P(Z(x + h) = j | Z(x) = i)` plays the role of the variogram for
-categories. Diagonal curves (auto-transiograms) fall from 1 to the proportion `p_j`;
-off-diagonal curves (cross-transiograms) rise from 0 to `p_j`.
+A transiogram `t_ij(h) = P(Z(x + h) = j | Z(x) = i)` measures categorical spatial continuity in the way a variogram measures continuous grades. Diagonal curves (auto-transiograms) start at `1` at lag `0` and decay toward the sill proportion `p_j`. Off-diagonal curves (cross-transiograms) start at `0` and rise toward `p_j`.
 
-## Experimental transiograms
+## Measure experimental transiograms
 
-| Function | Data |
-| --- | --- |
-| `tg.downhole_transiogram(codes, lags=, from_=, to=)` | intervals along holes: exact overlap lengths, no lag tolerance |
-| `tg.experimental_transiogram(coords, codes, direction=, lag=, n_lags=)` | points: lag classes with angle and bandwidth tolerances, `pairs="same_hole"` or `"different_hole"` |
-| `tg.grid_transiogram(codes, grid, offset=, n_lags=)` | a categorical grid along one cell offset |
+Choose the estimator that matches your data support:
 
-Each returns an `ExperimentalTransiogram` with `lags`, `mean_lags`, `counts` and `probabilities`
-as `(n_lags, k, k)` arrays. A direction is `(azimuth, dip)` in degrees; dip -90 points up.
+| Function | Input support | Notes |
+| --- | --- | --- |
+| `tg.downhole_transiogram(codes, lags=, from_=, to=)` | Drillhole intervals | Exact interval overlap lengths, no lag tolerance |
+| `tg.experimental_transiogram(coords, codes, direction=, lag=, n_lags=)` | 3D points or composites | Lag classes with angle and bandwidth tolerances; `pairs="same_hole"` or `"different_hole"` |
+| `tg.grid_transiogram(codes, grid, offset=, n_lags=)` | Categorical 3D grid | Counts cell pairs along one integer cell offset |
 
-## Models
+Every estimator returns an `ExperimentalTransiogram` with `lags`, `mean_lags`, `counts`, and `probabilities` shaped `(n_lags, k, k)`. Specify directional vectors as `(azimuth, dip)` in degrees, where dip `-90` points vertically upward.
 
-`tg.TransiogramModel` models one direction:
+## Fit 1D and 3D models
 
-- `TransiogramModel.markov(rates)`: `T(h) = exp(R h)`; `fit_markov(experimental, proportions=)`
-  fits `R` by weighted least squares. Pass the sample proportions to fix the sills there: without
-  them the sills are the stationary proportions of the starting rates, which on 40 seeded
-  5 x 60 m logs differ from the data proportions by up to 0.046 (the data proportions miss the
-  truth by up to 0.107; `crates/transiogram/tests/audit.rs`). A fit that does not converge
-  raises `ConvergenceError` instead of returning the last simplex point.
-- `TransiogramModel.entrywise(proportions, structures, ranges)`: one exponential, spherical or
-  Gaussian curve per entry, with a complement entry per row that closes it to 1 (Li 2007);
-  `fit_entrywise` fits the ranges. Construction raises if any entry goes negative, naming it.
+`tg.TransiogramModel` represents transiograms along one direction through two parametric families:
 
-`tg.TransitionModel(proportions, rates_x, rates_y, rates_z, rotation=)` is the 3D model the grid
-simulations use: one generator per principal axis, interpolated in between (Carle and Fogg), and
-rotated by azimuth, dip and rake. `TransitionModel.from_geology(proportions, mean_lengths)` builds
-it from mean lengths per axis, with maximum-entropy juxtapositions unless you give `embedded_*`.
+- **Markov models** (`TransiogramModel.markov(rates)` and `TransiogramModel.fit_markov(experimental, proportions=)`): compute `T(h) = exp(R h)` from a rate matrix `R` fitted by weighted least squares. Pass `proportions` to anchor the sills at sample proportions; without them, the sills drift to the starting generator's stationary proportions (up to `0.046` away from sample proportions across 40 seeded `5 x 60 m` logs in `crates/transiogram/tests/audit.rs`). A non-convergent fit raises `tg.ConvergenceError`.
+- **Entrywise models** (`TransiogramModel.entrywise(proportions, structures, ranges)` and `fit_entrywise`): fit one exponential, spherical, or Gaussian curve per entry and close each row to `1` through a complement entry (Li 2007). Construction raises `tg.InvalidInput` if any entry becomes negative.
 
-## Fit quality
+`tg.TransitionModel(proportions, rates_x, rates_y, rates_z, rotation=)` builds the 3D anisotropic model consumed by T-PROGS, MCP, and MCRF. It takes one transition rate matrix per principal axis, interpolates intermediate directions following Carle and Fogg, and rotates axes by `(azimuth, dip, rake)` in degrees. Call `TransitionModel.from_geology(proportions, mean_lengths)` to construct maximum-entropy generators directly from mean lengths per axis, with optional `embedded_x`, `embedded_y`, and `embedded_z` matrices.
 
-`TransiogramModel.residuals(experimental)` (Rust `Model1D::residuals`) returns experimental minus
-model `t_ij` at every lag, `(n_lags, k, k)`: the misfit that `fit_markov` and `fit_entrywise`
-minimise. A Markov model cannot follow a log whose transiogram oscillates, such as cyclic beds of
-nearly constant thickness; the residuals show how far it falls short.
+## Check residuals and cyclic limits
+
+Call `TransiogramModel.residuals(experimental)` to compute experimental minus model probabilities `(n_lags, k, k)`. Both Markov and entrywise models are monotonic at long lags and cannot reproduce oscillating transiograms from periodic beds of uniform thickness. Inspect the residuals to quantify that structural gap:
 
 ```python
 import numpy as np
 import transiograms as tg
 
-d = tg.datasets.varved_sequence()
-exp = tg.downhole_transiogram(d["CODE"], lags=[0.5, 1.0, 1.5, 2.0], holes=d["HOLE_ID"], from_=d["FROM"], to=d["TO"])
+d = tg.datasets.varved_sequence(seed=0)
+exp = tg.downhole_transiogram(
+    d["CODE"], lags=[0.5, 1.0, 1.5, 2.0], holes=d["HOLE_ID"], from_=d["FROM"], to=d["TO"]
+)
 fit = tg.TransiogramModel.fit_markov(exp)
 print(f"varved: largest |residual| = {np.nanmax(np.abs(fit.residuals(exp))):.3f}")
 
@@ -55,7 +43,8 @@ thickness = rng.integers(3, 6, size=20_000)
 codes = np.repeat(np.arange(20_000) % 3, thickness)
 cyclic = tg.downhole_transiogram(codes, lags=np.arange(1.0, 13.0), depth=np.arange(codes.size) + 0.5)
 r = tg.TransiogramModel.fit_markov(cyclic).residuals(cyclic)
-print(f"cyclic: largest |residual| = {np.nanmax(np.abs(r)):.3f} at lag {cyclic.lags[np.nanargmax(np.abs(r).max(axis=(1, 2)))]:.0f}")
+worst_lag = cyclic.lags[np.nanargmax(np.abs(r).max(axis=(1, 2)))]
+print(f"cyclic: largest |residual| = {np.nanmax(np.abs(r)):.3f} at lag {worst_lag:.0f}")
 ```
 
 ```text
@@ -63,19 +52,10 @@ varved: largest |residual| = 0.046
 cyclic: largest |residual| = 0.449 at lag 8
 ```
 
-The varved logs come from a Markov chain, so their residuals are sampling noise. The cyclic log
-(beds 0, 1, 2 in turn, 3 to 5 cells thick) is not Markov: the best Markov fit misses it by 0.45.
-The seeded Rust test `markov_fit_residuals_quantify_a_cyclic_log` pins that gap between 0.40 and
-0.50. The entrywise curves rise monotonically too, so neither family follows such a log; where
-the residuals stay large, treat the model as an approximation at those lags.
+The Markov-generated varved logs show small sampling residuals (`0.046`). On the periodic 3-to-5-cell cyclic sequence, the best Markov fit misses lag `8` by `0.449`. When your residuals stay large at mid lags, treat the transiogram model as a smoothed approximation over those lags.
 
-## Theory checks
+## Verification guarantees
 
-At 200 lags up to 20 mean lengths and at `10^4` mean lengths, every model has non-negative
-entries, rows summing to 1 within `1e-12`, `T(0) = I` and `T(h) -> 1 p^T`. The suite also checks
-the reversal identity `p_i t_ij(h) = p_j t_ji(-h)`, `det T(h) = exp(h tr R)`, the mean-length
-ellipsoid, the downhole estimator against exact interval overlaps, the point estimator against the
-grid estimator, and that `fit_markov` recovers a known `R` within 5 percent.
+Across 200 lags up to `20` mean lengths and at `10^4` mean lengths, the test suite checks non-negative entries, row sums equal to `1` within `1e-12`, `T(0) = I`, `T(h) -> 1 p^T`, reversal symmetry `p_i t_ij(h) = p_j t_ji(-h)`, and `det T(h) = exp(h tr R)`. It also checks `fit_markov` recovery of known rate matrices within `5%`.
 
-Worked pages: [transiograms](../examples/04-transiograms/01-transiograms/README.md) and
-[entrywise transiograms and closeness](../examples/04-transiograms/02-entrywise-and-closeness/README.md).
+See the [transiograms and closeness example](../examples/04-transiograms/README.md) and the [borehole-to-T-PROGS case study](../case-studies/01-borehole-tprogs/README.md).

@@ -1,6 +1,6 @@
 # HMM
 
-Emission distributions and `HiddenMarkovModel`. `Sequences` is a list of arrays (one per hole) or one array with `holes=`; `Rows` is a list of arrays or one array, matching the input. See the [guide](../guide/hidden-markov.md).
+Emission distributions and `HiddenMarkovModel`. `Sequences` accepts a list of per-hole arrays or one stacked array with `holes=`. `Rows` matches the input shape. Read the [hidden and semi-Markov guide](../guide/hidden-and-semi-markov.md) for usage.
 
 ::: transiograms.Categorical
 

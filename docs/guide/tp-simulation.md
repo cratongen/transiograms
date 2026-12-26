@@ -1,67 +1,52 @@
 # T-PROGS simulation
 
-Transition-probability cokriging (Carle and Fogg) estimates the probability of each category at
-a cell from the nearest hard data, with the transition model in place of the covariances.
-`tg.tp_cokriging` returns those probabilities without simulating; `tg.tprogs_simulate` draws
-realizations by sequential indicator simulation and then quenches each one towards the model
-transiograms.
+Transition-probability cokriging (Carle and Fogg) estimates category probabilities at each grid cell from nearby hard data using a 3D `TransitionModel` in place of indicator covariances. Call `tg.tp_cokriging` when you want probability maps without simulating. Call `tg.tprogs_simulate` to draw realizations by sequential indicator simulation (SIS) and then quench each realization toward the target proportions and short-lag transiograms.
 
 ```python
 import numpy as np
 import transiograms as tg
 
-d = tg.datasets.layered_drillholes()
-grid, model = tg.Grid.from_json(d["grid"]), tg.TransitionModel.from_json(d["model"])
+d = tg.datasets.layered_drillholes(seed=0)
+grid = tg.Grid.from_json(d["grid"])
+model = tg.TransitionModel.from_json(d["model"])
 xyz = np.column_stack([d["X"], d["Y"], d["Z"]])
-real = tg.tprogs_simulate(model, grid, xyz, d["CODE"], n=20, seed=0)
-real.realizations, real.proportions, real.probabilities
+real = tg.tprogs_simulate(model, grid, xyz, d["CODE"], n=10, seed=0)
+print(real.realizations.shape, real.proportions.mean(axis=0).round(3))
 ```
 
-Hard data are points (composite midpoints); `Grid.snap` assigns each cell the point nearest its
-centre. `mask` marks active cells. `max_data` (even) caps the data per cokriging system and
-`closeness_limit` drops offsets whose transition matrix is close to the proportions. Quenching
-runs up to `quench_iterations` zero-temperature sweeps over the lags with closeness above
-`quench_limit` and stops when the objective gains less than `quench_tol`. Hard cells never change.
+```text
+(10, 30720) [0.5   0.3   0.199]
+```
 
-## Results
+## Conditioning and quenching controls
 
-`Prediction` holds `probabilities` `(n_cells, k)`, `most_likely`, the normalised `entropy` and the
-fraction of cells whose probabilities needed clipping. `Realizations` holds `realizations`
-`(n, n_cells)` int64 with -1 outside the mask, per-realization `proportions`, ensemble
-`probabilities`, and the quench `objective` per sweep. Cells run x fastest, so
-`values.reshape(grid.shape)` indexes `[k, j, i]`.
+Pass hard data as 3D point coordinates (such as composite midpoints). Internally, `grid.snap` assigns each occupied cell the datum nearest its centroid. Use `mask` to restrict simulation to active cells; inactive cells receive `-1`.
 
-## Memory
+Control neighbourhood size and annealing with four parameters:
 
-Simulation memory is sized from the available memory (`MemAvailable` on Linux, the available
-physical memory on Windows, the installed memory on macOS), or from
-`memory=` in bytes. A request that does not fit raises `tg.InvalidInput` naming the bytes it
-needs before anything is allocated.
+- `max_data` (even integer) caps the number of conditioning data in each cokriging system.
+- `closeness_limit` drops lags whose transition matrix is too close to the sill proportions.
+- `quench_iterations` and `quench_tol` bound the zero-temperature quench sweeps over lags with closeness above `quench_limit`.
+- `quench=False` skips quenching when you want raw SIS realizations.
 
-## Theory checks
+Hard cells never change during simulation or quenching.
 
-The suite checks that a single datum gives exactly one row of `T(x0 - x1)`, that probabilities
-sum to 1 within `1e-12`, that every realization honours every hard cell, that quenching never
-raises its objective, and that results repeat for a seed. The Rust M5 test runs 20 realizations
-and checks proportions within 0.02 and auto-transiograms within 0.05 RMSE. That RMSE bound is a
-fixed tolerance, not a sampling bound, and it does not cover cross-transiograms; the next section
-gives the measured gap.
+## Inspect results and memory budgets
 
-## Fit quality and the limit of the method
+`tg.tp_cokriging` returns a `Prediction` holding `probabilities` `(n_cells, k)`, `most_likely`, normalized `entropy`, and `corrected` (the fraction of cells requiring probability clipping). `tg.tprogs_simulate` returns `Realizations` holding `realizations` `(n, n_cells)` int64 codes, per-realization `proportions`, ensemble `probabilities`, and quench `objective` histories. Grid cells run `x` fastest, so `values.reshape(grid.shape)` indexes `[iz, iy, ix]`.
 
-`tg.fit_quality` compares the realizations with the model: the proportions of every realization
-and of the ensemble, and the grid transiograms at lags 1 to `n_lags` along each direction, with
-a standard error from the spread across realizations. `max_standard_errors` above about 4 means
-the ensemble misses the model by more than sampling error.
+Both functions check estimated memory against available system RAM (or an explicit `memory=` byte limit) before allocating. Oversized requests raise `tg.InvalidInput` with the required byte count.
 
-Sequential indicator simulation from cokriging is an approximation: the indicator kriging
-weights do not make the simulated field a Markov chain random field with the model
-transiograms. The quench then fits only the lags it targets, those with closeness above
-`quench_limit` (the adjacent cells with the default 0.4). Unconditional simulation of the M5
-model on a 48 x 48 x 32 grid of 3 x 3 x 0.5 m cells, 10 realizations at seed 1, lags 1 to 6 along
-x, +z and -z:
+## Measure reproduction and mid-lag limits
+
+Call `tg.fit_quality` to compare simulated realizations against the input `TransitionModel`. It reports ensemble proportion errors, grid transiograms along lags `1..n_lags`, and `max_standard_errors` across realizations. Values of `max_standard_errors` above `4` indicate systematic departure beyond Monte Carlo noise.
+
+Indicator cokriging weights do not produce an exact Markov chain random field, and quenching fits only lags with closeness above `quench_limit` (adjacent cells at the default `0.4`). Run an unconditional test on a `48 x 48 x 32` grid (`3 x 3 x 0.5 m` cells, `10` realizations):
 
 ```python
+import numpy as np
+import transiograms as tg
+
 pi_z = [[0.0, 0.6, 0.4], [0.7, 0.0, 0.3], [0.2105263158, 0.7894736842, 0.0]]
 lengths = [[12.0, 8.0, 6.0], [12.0, 8.0, 6.0], [2.0, 1.0, 0.8]]
 m5 = tg.TransitionModel.from_geology([0.5, 0.3, 0.2], lengths, embedded_z=pi_z, background=2)
@@ -78,14 +63,10 @@ FitQuality(n=10, k=3, offsets=18, proportion_error=0.0000, transiogram_error=0.0
 largest gap per lag along x: [0.    0.022 0.026 0.023 0.019 0.013]
 ```
 
-The quench matches lag 1 and the proportions, but auto- and cross-transiograms miss the model by
-up to 0.026 (13 to 15 standard errors on each axis) at lags 2 to 4. Minority categories come out
-too continuous at mid lags: along x at lag 3, `t_22` is 0.350 against 0.324 and `t_20` 0.382
-against 0.405; along +z at lag 3, `t_11` is 0.406 against 0.383. More quench sweeps change
-nothing: each realization records two objective values, so the quench stops on `quench_tol`
-long before `quench_iterations`. A lower `quench_limit` (13 lags at 0.1) gives 0.027. Without the quench
-(`quench=False`) the gap is 0.075 (about 20 standard errors) and the proportions miss by 0.018.
-`crates/tpsim/tests/limits.rs` pins these numbers and fails if a change moves them out of their
-band. Check `tg.fit_quality` on your own grid before you rely on mid-lag transiograms.
+Quenching matches proportions (`0.0000` error) and lag 1 (`0.000` error), while lags 2 to 4 depart by up to `0.026` (`15.4` standard errors). Minority categories become more continuous at mid lags (`t_22` along `x` at lag 3 is `0.350` versus `0.324` in the model). Lowering `quench_limit` to `0.1` yields a `0.027` gap, and disabling quenching (`quench=False`) widens the gap to `0.075` with a `0.018` proportion error. Always inspect `tg.fit_quality` on your project grid before relying on mid-lag continuity.
 
-Worked page: [T-PROGS](../examples/05-tp-simulation/01-tprogs/README.md).
+## Verification guarantees
+
+The test suite verifies that a single datum returns the exact row of `T(x0 - x1)`, probabilities sum to `1` within `1e-12`, every realization honours every snapped hard cell, quenching never increases its objective, and seeded runs match bit-for-bit across thread counts.
+
+See the [T-PROGS example](../examples/05-tprogs/README.md) and the [borehole-to-T-PROGS case study](../case-studies/01-borehole-tprogs/README.md).

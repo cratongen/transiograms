@@ -15,7 +15,8 @@ PAGES = sorted(
         *(ROOT / "docs").glob("*.md"),
         *(ROOT / "docs" / "guide").glob("*.md"),
         *(ROOT / "docs" / "api").glob("*.md"),
-        *(ROOT / "examples").glob("[0-9][0-9]-*/[0-9][0-9]-*/README.md"),
+        *(ROOT / "examples").glob("[0-9][0-9]-*/README.md"),
+        *(ROOT / "examples" / "case-studies").glob("[0-9][0-9]-*/README.md"),
     ]
     if "```python" in p.read_text(encoding="utf-8")
 )
@@ -62,7 +63,9 @@ def test_documented_code_runs_and_prints_what_the_page_says(page, tmp_path):
 
 @pytest.mark.parametrize("page", EXAMPLE_PAGES)
 def test_full_script_download_runs_on_its_own(page, tmp_path):
-    script = next((ROOT / page).parent.glob("example_*.py"))
+    folder = (ROOT / page).parent
+    scripts = sorted(folder.glob("example_*.py")) + sorted(folder.glob("case_study_*.py"))
+    script = scripts[0]
     alone = tmp_path / script.name
     alone.write_text(script.read_text(encoding="utf-8"), encoding="utf-8")
     python = os.environ.get("TG_DOCS_PYTHON", sys.executable)

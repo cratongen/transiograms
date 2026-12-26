@@ -1,6 +1,6 @@
 # Chain
 
-Markov chains, statistical tests, sojourns and 1D simulation. The [guide](../guide/markov-chains.md) explains the methods.
+Markov chains, sequence tests, sojourn distributions, and 1D simulation. Read the [Markov chains guide](../guide/markov-chains.md) for usage and assumptions.
 
 ::: transiograms.TestResult
 

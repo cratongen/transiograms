@@ -1,5 +1,5 @@
 site_name: transiograms
-site_description: Markov models of geological categories, with Markov chains, hidden and semi-Markov models, transiograms and categorical grid simulation.
+site_description: Markov models of geological categories, with Markov chains, hidden and semi-Markov models, transiograms, and categorical grid simulation.
 site_url: https://cratongen.github.io/transiograms/
 repo_url: https://github.com/cratongen/transiograms
 repo_name: cratongen/transiograms
@@ -54,6 +54,7 @@ markdown_extensions:
 hooks:
   - docs/hooks.py
 exclude_docs: |
+  design/
   hooks.py
   griffe_runtime_docs.py
   __pycache__/
@@ -84,49 +85,29 @@ plugins:
 
 nav:
   - Home: index.md
-  - Install and release: install-and-release.md
+  - Install: install.md
   - Guide:
       - Markov chains: guide/markov-chains.md
-      - Hidden Markov models: guide/hidden-markov.md
-      - Semi-Markov models and selection: guide/semi-markov.md
+      - Hidden and semi-Markov models: guide/hidden-and-semi-markov.md
       - Transiograms: guide/transiograms.md
       - T-PROGS simulation: guide/tp-simulation.md
       - MCP and MCRF: guide/mcrf-mcp.md
-      - Working with boitata: guide/boitata.md
+      - Protocol and boitata: guide/protocol.md
   - Examples:
-      - Embedded chains: examples/01-markov-chains/01-embedded-chains/README.md
-      - Tests and simulation: examples/01-markov-chains/02-tests-and-simulation/README.md
-      - Electrofacies: examples/02-hidden-markov/01-electrofacies/README.md
-      - Counts and mixtures: examples/02-hidden-markov/02-counts-and-mixtures/README.md
-      - Durations and selection: examples/03-semi-markov-and-selection/01-durations-and-selection/README.md
-      - Duration laws: examples/03-semi-markov-and-selection/02-duration-laws/README.md
-      - Transiograms: examples/04-transiograms/01-transiograms/README.md
-      - Entrywise and closeness: examples/04-transiograms/02-entrywise-and-closeness/README.md
-      - T-PROGS: examples/05-tp-simulation/01-tprogs/README.md
-      - MCP and MCRF: examples/06-mcrf-mcp/01-mcp-and-mcrf/README.md
-      - boitata integration: examples/07-boitata-integration/01-drillholes-to-grid/README.md
-  - API reference:
+      - Markov chains and bridges: examples/01-markov-chains/README.md
+      - Electrofacies HMM: examples/02-electrofacies-hmm/README.md
+      - Semi-Markov durations and selection: examples/03-semi-markov/README.md
+      - Transiograms and closeness: examples/04-transiograms/README.md
+      - T-PROGS simulation: examples/05-tprogs/README.md
+      - MCP and MCRF: examples/06-mcrf-mcp/README.md
+  - Case studies:
+      - Borehole logs to 3D T-PROGS facies model: case-studies/01-borehole-tprogs/README.md
+      - Well-log electrofacies segmentation and MCRF prediction: case-studies/02-electrofacies-mcrf/README.md
+  - API:
       - Core: api/core.md
       - Chain: api/chain.md
       - HMM: api/hmm.md
       - HSMM: api/hsmm.md
       - Transiograms: api/transiogram.md
-      - TP simulation: api/tpsim.md
-      - MCRF and MCP: api/mcrf.md
-      - boitata integration: api/integration.md
+      - Simulation and prediction: api/simulation.md
       - Plots, datasets, checks: api/extras.md
-  - Design notes:
-      - Status and limits: status.md
-      - Contract: design/spec.md
-      - Core: design/core.md
-      - Chain: design/chain.md
-      - HMM: design/hmm.md
-      - HSMM: design/hsmm.md
-      - Transiograms: design/transiogram.md
-      - TP simulation: design/tpsim.md
-      - MCRF and MCP: design/mcrf.md
-  - Changelog: changelog.md
-  - Contributing:
-      - How to contribute: contributing.md
-      - Release checklist: release-checklist.md
-      - Brand: brand.md

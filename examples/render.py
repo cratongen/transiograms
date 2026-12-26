@@ -1,15 +1,16 @@
-"""Runs each page's script (examples/NN-topic/NN-page/example_NN_NN.py) cell by cell and writes its README.md.
+"""Runs each example and case-study script cell by cell and writes its README.md.
 
-The module docstring is the opening text. Cells start with `# %%` (code), `# %% [markdown]` (text written as
-`# ` comments) or `# %% [hidden]` (run, not shown). Each script runs in its own folder, so the
-figures it saves with `fig.savefig("name.png")` land next to it; `common.py` sets the figure style
-here, so the scripts themselves need nothing beyond transiograms, NumPy and matplotlib. `render.py 01-markov-chains/01-fit` renders one page; no
-argument renders every page.
+The module docstring is the opening text. Cells start with `# %%` (code), `# %% [markdown]` (text
+written as `# ` comments), or `# %% [hidden]` (run, not shown). Each script runs in its own folder,
+so figures saved with `fig.savefig("name.png")` land next to the script. `common.py` sets the
+shared figure style. Pass relative paths such as `01-markov-chains` or
+`case-studies/01-borehole-tprogs` to render selected pages, or pass no arguments to render all pages.
 """
 
 import ast
 import contextlib
 import io
+import shutil
 import sys
 from pathlib import Path
 
@@ -19,6 +20,7 @@ matplotlib.use("Agg")
 import matplotlib.figure
 
 ROOT = Path(__file__).resolve().parent
+DOCS_STUDIES = ROOT.parent / "docs" / "case-studies"
 sys.path.insert(0, str(ROOT))
 import common  # noqa: F401  (applies the shared figure style)
 
@@ -76,14 +78,35 @@ def render(script: Path) -> str:
     return "\n\n".join(parts) + "\n"
 
 
+def _find_script(folder: Path) -> Path:
+    candidates = sorted(folder.glob("example_*.py")) + sorted(folder.glob("case_study_*.py"))
+    if not candidates:
+        raise FileNotFoundError(f"no script in {folder}")
+    return candidates[0]
+
+
 def pages() -> list[Path]:
-    return sorted(ROOT.glob("[0-9][0-9]-*/[0-9][0-9]-*/example_*.py"))
+    examples = sorted(ROOT.glob("[0-9][0-9]-*/example_*.py"))
+    studies = sorted((ROOT / "case-studies").glob("[0-9][0-9]-*/case_study_*.py"))
+    return examples + studies
+
+
+def _sync_case_study(script: Path) -> None:
+    studies_root = ROOT / "case-studies"
+    if studies_root not in script.parents:
+        return
+    out = DOCS_STUDIES / script.parent.relative_to(studies_root)
+    out.mkdir(parents=True, exist_ok=True)
+    for f in script.parent.iterdir():
+        if f.suffix in {".md", ".png", ".py"}:
+            shutil.copy2(f, out / f.name)
 
 
 if __name__ == "__main__":
-    chosen = [next((ROOT / p).glob("example_*.py")) for p in sys.argv[1:]] or pages()
+    chosen = [_find_script(ROOT / p) for p in sys.argv[1:]] or pages()
     for script in chosen:
         (script.parent / "README.md").write_text(render(script), encoding="utf-8", newline="\n")
+        _sync_case_study(script)
         print(f"rendered {script.parent.relative_to(ROOT).as_posix()}")
     if not chosen:
         print("no example pages yet")

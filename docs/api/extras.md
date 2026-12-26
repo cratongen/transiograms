@@ -1,21 +1,19 @@
 # Plots, datasets, checks
 
-These submodules are not star-exported: write `tg.plot.transiogram(...)`.
+These submodules are accessed as attributes (`tg.plot`, `tg.datasets`, `tg.checks`).
 
 ## tg.plot
 
-Every function takes `ax=None` (or `axes=None`), returns `(fig, ax)` or `(fig, axes)`, forwards
-`**kwargs` to its main matplotlib call and imports matplotlib only when called
-(`pip install 'transiograms[plot]'`).
+Every plotting function accepts `ax=None` (or `axes=None`), returns `(fig, ax)` or `(fig, axes)`, forwards `**kwargs` to Matplotlib, and imports Matplotlib on demand (`pip install "transiograms[plot]"`).
 
-| Function | Draws |
+| Function | Output |
 | --- | --- |
-| `transition_matrix(matrix, *, categories=None, annotate=True)` | heat map of a matrix or a `MarkovChain` |
-| `sojourn(sojourn, code, *, exponential=True)` | Kaplan-Meier thickness survival and the exponential law |
-| `strip_log(codes, *, depth=None, from_=None, to=None, posterior=None, categories=None)` | a categorical log, with posterior bands |
-| `selection(table, *, criteria=("aic", "bic", "icl"))` | a `select_states` table |
-| `transiogram(experimental=None, model=None, *, h=None, categories=None)` | the `k x k` grid of transiograms |
-| `grid_slice(values, grid, *, axis="z", index=0, categories=None)` | one slice of a grid property |
+| `transition_matrix(matrix, *, categories=None, annotate=True)` | Heat map of a matrix or `MarkovChain` |
+| `sojourn(sojourn, code, *, exponential=True)` | Kaplan-Meier thickness survival curve and exponential law |
+| `strip_log(codes, *, depth=None, from_=None, to=None, posterior=None, categories=None)` | Categorical log with optional posterior probability bands |
+| `selection(table, *, criteria=("aic", "bic", "icl"))` | State selection criteria from `select_states` |
+| `transiogram(experimental=None, model=None, *, h=None, categories=None)` | `k x k` matrix of transiogram curves |
+| `grid_slice(values, grid, *, axis="z", index=0, categories=None)` | 2D slice through a 3D grid property |
 
 ::: transiograms.plot
     options:
@@ -25,13 +23,13 @@ Every function takes `ax=None` (or `axes=None`), returns `(fig, ax)` or `(fig, a
 
 ## tg.datasets
 
-Seeded synthetic data with known parameters; each takes `seed=0` and returns a dict.
+Offline seeded synthetic datasets returning dictionaries of NumPy arrays and model JSON strings.
 
-| Function | Content |
+| Function | Contents |
 | --- | --- |
-| `varved_sequence()` | 12 holes of sand, silt and clay intervals: `HOLE_ID`, `FROM`, `TO`, `CODE`, `names`, `generator` |
-| `electrofacies_logs()` | 20 wells x 300 samples from a 3-state Gaussian HMM: `HOLE_ID`, `DEPTH`, `GR`, `RHOB`, `STATE`, `model` |
-| `layered_drillholes()` | 25 vertical holes through an unconditional MCRF field, which departs from its `model` (quantified in the docstring): `X`, `Y`, `Z`, `FROM`, `TO`, `HOLE_ID`, `CODE`, `field`, `model`, `grid` |
+| `varved_sequence(seed=0)` | 12 vertical holes of sand, silt, and clay intervals (`HOLE_ID`, `FROM`, `TO`, `CODE`, `names`, `generator`) |
+| `electrofacies_logs(seed=0)` | 20 wells x 300 samples from a 3-state Gaussian HMM (`HOLE_ID`, `DEPTH`, `GR`, `RHOB`, `STATE`, `model`) |
+| `layered_drillholes(seed=0)` | 25 vertical holes through a 3D MCRF realization (`X`, `Y`, `Z`, `FROM`, `TO`, `HOLE_ID`, `CODE`, `field`, `model`, `grid`) |
 
 ::: transiograms.datasets
     options:
@@ -41,16 +39,16 @@ Seeded synthetic data with known parameters; each takes `seed=0` and returns a d
 
 ## tg.checks
 
-Pure NumPy reference implementations the tests compare against.
+Pure NumPy reference oracles used by the test suite and verification scripts.
 
 | Function | Computes |
 | --- | --- |
-| `quasi_independence(counts)` | expected embedded counts by iterative proportional fitting |
-| `kemeny_snell_std(P, n)` | standard deviation of chain proportions over `n` steps |
-| `markov_bridge_marginal(P, a, b, n, t)` | `P(x_t = j | x_0 = a, x_n = b)` |
-| `brute_force_hmm(start, transition, log_b)` | log-likelihood, best path and its log-probability, posteriors and path entropy over all paths |
-| `brute_force_hsmm(start, transition, log_d, log_survivor, log_b)` | the same for a semi-Markov model |
-| `mcp_brute_force(p, T_list, codes)` | the MCP conditional from the maximum-entropy joint table |
+| `quasi_independence(counts)` | Expected embedded counts by iterative proportional fitting |
+| `kemeny_snell_std(P, n)` | Standard deviation of chain proportions over `n` steps |
+| `markov_bridge_marginal(P, a, b, n, t)` | Exact marginal `P(x_t = j | x_0 = a, x_n = b)` |
+| `brute_force_hmm(start, transition, log_b)` | Exhaustive log-likelihood, Viterbi path, posteriors, and path entropy |
+| `brute_force_hsmm(start, transition, log_d, log_survivor, log_b)` | Exhaustive semi-Markov log-likelihood, Viterbi path, posteriors, and entropy |
+| `mcp_brute_force(p, T_list, codes)` | Exact maximum-entropy MCP conditional distribution |
 
 ::: transiograms.checks
     options:

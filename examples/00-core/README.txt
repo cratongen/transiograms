@@ -1,1 +1,0 @@
-Core: categories and grids.

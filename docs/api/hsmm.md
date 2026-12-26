@@ -1,6 +1,6 @@
 # HSMM
 
-Duration laws, `HiddenSemiMarkovModel` and `select_states`. A duration law (`DurationLaw`) is one of the four classes below. The methods match `HiddenMarkovModel`. See the [guide](../guide/semi-markov.md).
+Duration laws, `HiddenSemiMarkovModel`, and `select_states`. `DurationLaw` is one of the four classes below. Read the [hidden and semi-Markov guide](../guide/hidden-and-semi-markov.md) for usage.
 
 ::: transiograms.Geometric
 

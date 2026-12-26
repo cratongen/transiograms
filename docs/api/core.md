@@ -1,16 +1,10 @@
 # Core
 
-`tg.Categories(names, *, colors=None)` holds category names in code order. `encode(labels)` returns
-int64 codes with -1 for missing labels; `decode(codes)` returns the names, None for -1.
-`Categories.from_labels(labels)` sorts the unique labels, numerically when every label is an integer.
+Core value types and exceptions.
 
-`tg.Grid(origin, size, count)` is an axis-aligned grid whose origin is the corner of the first cell.
-Cells run x fastest, then y, then z, so `values.reshape(grid.shape)` indexes `[k, j, i]`.
-`grid.coords` gives the centroids and `grid.snap(coords, codes, *, mask=None)` assigns hard data to
-cells: the point nearest to a cell's centroid wins.
-
-Every error derives from `tg.TransiogramsError`. `tg.InvalidInput` is also a `ValueError` and
-`tg.ConvergenceError` a `RuntimeError`.
+- `tg.Categories(names, *, colors=None)` stores category names in integer code order. `encode` maps missing values to `-1` (`int64`); `decode` maps `-1` to `None`.
+- `tg.Grid(origin, size, count)` defines an axis-aligned 3D grid with `origin` at the minimum corner of cell `(0, 0, 0)`. Cells run `x` fastest, then `y`, then `z`, so `values.reshape(grid.shape)` indexes `[iz, iy, ix]`.
+- `tg.TransiogramsError` is the base exception. `tg.InvalidInput` subclasses `ValueError`, and `tg.ConvergenceError` subclasses `RuntimeError`.
 
 ::: transiograms.Categories
 

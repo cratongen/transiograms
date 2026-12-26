@@ -215,7 +215,7 @@ def test_rust_toolchain_pin_meets_the_declared_rust_version():
     channel = _toml("rust-toolchain.toml")["toolchain"]["channel"]
     msrv = _toml("Cargo.toml")["workspace"]["package"]["rust-version"]
     assert tuple(map(int, channel.split("."))) >= tuple(map(int, msrv.split(".")))
-    assert msrv in (ROOT / "docs" / "install-and-release.md").read_text(encoding="utf-8")
+    assert msrv in (ROOT / "docs" / "install.md").read_text(encoding="utf-8")
     assert _toml("mise.toml")["tasks"]["test-sdist"]["env"]["RUSTUP_TOOLCHAIN"] == channel
 
 
@@ -262,13 +262,6 @@ def test_built_sdist_carries_the_licences_and_the_lockfile():
     with tarfile.open(_dist("transiograms-*.tar.gz")) as t:
         names = {n.split("/", 1)[1] for n in t.getnames() if "/" in n}
     assert {*LICENSE_FILES, "Cargo.lock", "pyproject.toml", "crates/py/Cargo.toml"} <= names
-
-
-def test_release_checklist_records_the_lifted_release_gate():
-    text = (ROOT / "docs" / "release-checklist.md").read_text(encoding="utf-8")
-    assert "## Release gate lifted on 2026-11-24" in text
-    assert "local plan issue transiograms L03." in text
-    assert "release-checklist.md" in (ROOT / "mkdocs.yml").read_text(encoding="utf-8")
 
 
 def test_contributing_and_issue_templates_say_code_starts_with_an_issue():

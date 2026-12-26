@@ -179,8 +179,7 @@ def test_palette_is_grey_and_the_rest_of_the_theme_uses_only_tokens():
     assert used <= defined, used - defined
     greys = set(re.findall(r"(--tg-(?:grey-\d+|black|white))\s*:", palette))
     assert greys <= used, f"tokens no page uses: {sorted(greys - used)}"
-    count = {7: "seven"}[len(greys - {"--tg-black", "--tg-white"})]
-    assert f"black, white and {count} greys" in (REPO / "docs" / "brand.md").read_text(encoding="utf-8")
+    assert len(greys - {"--tg-black", "--tg-white"}) == 7
 
 
 def test_the_theme_makes_no_outside_request():

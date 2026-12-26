@@ -1,6 +1,6 @@
 # Transiograms
 
-Experimental transiograms, the one-directional `TransiogramModel`, the 3D `TransitionModel`, and the `fit_quality` report that compares simulated realizations with their model. See the [guide](../guide/transiograms.md); the report is described in the [T-PROGS](../guide/tp-simulation.md) and [MCP and MCRF](../guide/mcrf-mcp.md) guides.
+Experimental transiogram estimators, 1D `TransiogramModel`, 3D `TransitionModel`, and `fit_quality`. Read the [transiograms guide](../guide/transiograms.md) for usage.
 
 ::: transiograms.ExperimentalTransiogram
 

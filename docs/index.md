@@ -9,31 +9,27 @@ title: transiograms
 ![transiograms](brand/wordmark-black.svg#only-light){ width="372" }
 ![transiograms](brand/wordmark-white.svg#only-dark){ width="372" }
 
-<p class="tg-pitch">Markov models of geological categories: fit facies and lithology sequences down drillholes, model transiograms, and simulate categories on 3D grids.</p>
+<p class="tg-pitch">Markov models of geological categories in Rust and Python. Fit lithology sequences down drillholes, model 1D and 3D transiograms, and simulate facies on 3D grids.</p>
 
-[Install](install-and-release.md){ .md-button .md-button--primary }
+[Install](install.md){ .md-button .md-button--primary }
 [Guide](guide/markov-chains.md){ .md-button }
-[Examples](examples/01-markov-chains/01-embedded-chains/README.md){ .md-button }
+[Case studies](case-studies/01-borehole-tprogs/README.md){ .md-button }
 
 </div>
 
-transiograms is for geologists, geostatisticians and resource modellers who work with logged
-categories (facies, lithology, alteration, ore type) and want their spatial structure as numbers
-they can test. Along drillholes and logs it fits Markov chains, hidden Markov models and hidden
-semi-Markov models. On grids it builds 3D transition models from transiograms and simulates them
-with T-PROGS or Markov chain random fields (MCRF), or predicts them with MCP.
+Use `transiograms` when you work with logged geological categories such as facies, lithology, alteration, or ore type and want testable spatial models. Along drillholes and wireline logs, you fit Markov chains, hidden Markov models, and hidden semi-Markov models. On 3D grids, you build anisotropic transition models from transiograms and run T-PROGS, Markov chain random fields (MCRF), or Markov-type categorical prediction (MCP).
 
-The core is Rust and the Python package is `import transiograms as tg`. NumPy is the only runtime
-dependency. Every stochastic routine takes a `seed` and returns the same bits on any number of
-threads.
+The core runs in Rust and exposes the Python package `import transiograms as tg`. NumPy is the only required runtime dependency. Every stochastic function takes an integer `seed` and produces bit-identical output across thread counts.
 
 ## Quick start
+
+Install the package from PyPI:
 
 ```bash
 pip install transiograms
 ```
 
-Fit an embedded Markov chain to twelve seeded drillholes of sand, silt and clay:
+Fit an embedded Markov chain to 12 seeded drillholes of sand, silt, and clay:
 
 ```python
 import transiograms as tg
@@ -55,17 +51,14 @@ print(chain.independence_test())
 TestResult(name="independence", method="g", statistic=234.913759, df=1, p_value=5.0557e-53)
 ```
 
-Rows are the bed below, columns the bed above: sand passes up into silt 83% of the time and silt
-into clay 88% of the time, a fining-upward cycle. The independence test rejects random stacking.
+Rows represent the bed below and columns represent the bed above. Sand transitions upward into silt 83% of the time, and silt transitions into clay 88% of the time. The independence test rejects random stacking with `G = 234.9`.
 
-## Where to go next
+## Documentation map
 
-| Page | What it covers |
+| Section | What you find there |
 | --- | --- |
-| [Install and release](install-and-release.md) | pip from PyPI, a build from a clone or the sdist, wheels and Python versions, the release procedure |
-| [Guide](guide/markov-chains.md) | Each method, its arguments and the theory checks the tests run |
-| [Examples](examples/01-markov-chains/01-embedded-chains/README.md) | Worked pages on seeded data, with figures and downloadable scripts |
-| [API reference](api/core.md) | Every class and function, from the docstrings |
-| [Design notes](status.md) | Status and known limits of each method, the API contract and the algorithms |
-| [Changelog](changelog.md) | What changed in each release |
-| [Contributing](contributing.md) | Issues first, then pull requests; the commands every change runs |
+| [Install](install.md) | PyPI wheels, optional plotting dependencies, uv, conda, pixi, and source builds |
+| [Guide](guide/markov-chains.md) | Conceptual guides and method limits for chains, HMM/HSMM, transiograms, T-PROGS, MCRF, and the protocol |
+| [Examples](examples/01-markov-chains/README.md) | Six runnable task scripts with printed outputs, theory checks, and figures |
+| [Case studies](case-studies/01-borehole-tprogs/README.md) | Two end-to-end geological workflows with quantitative model checks |
+| [API](api/core.md) | Complete class, method, and function reference from docstrings |
