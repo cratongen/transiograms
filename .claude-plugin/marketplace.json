@@ -6,7 +6,7 @@
     {
       "name": "transiograms",
       "source": "./packaging/plugin",
-      "description": "How to write correct transiograms code: the kinds of object, the calls each one takes, and where to look up a signature in the installed package."
+      "description": "Write correct transiograms code for Markov chains, HMM/HSMM electrofacies segmentation, sojourn laws, transiograms, T-PROGS, MCRF, and MCP categorical simulation."
     }
   ]
 }

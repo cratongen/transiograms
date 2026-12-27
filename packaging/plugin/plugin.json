@@ -3,23 +3,33 @@
   "name": "transiograms",
   "displayName": "transiograms",
   "version": "0.2.0",
-  "description": "How to write correct transiograms code: the kinds of object, the calls each one takes, and where to look up a signature in the installed package.",
+  "description": "Write correct transiograms code for Markov chains, HMM/HSMM electrofacies segmentation, sojourn laws, transiograms, T-PROGS, MCRF, and MCP categorical simulation.",
   "author": { "name": "Gustavo Pretto Scholze" },
   "homepage": "https://cratongen.github.io/transiograms/",
   "repository": "https://github.com/cratongen/transiograms",
   "license": "MIT OR Apache-2.0",
-  "keywords": ["geostatistics", "markov", "transiogram", "geology", "python"],
+  "keywords": [
+    "geostatistics",
+    "markov",
+    "hmm",
+    "hsmm",
+    "transiogram",
+    "t-progs",
+    "mcrf",
+    "geology",
+    "python"
+  ],
   "suggestedPrompts": [
-    "Fit an embedded Markov chain to the varved drillholes and test independence",
-    "Segment the electrofacies gamma-ray logs with a Gaussian hidden Markov model",
-    "Simulate facies with T-PROGS and check the result with fit_quality"
+    "Fit an embedded Markov chain to the varved drillholes, compute entropy, and test independence",
+    "Select state count and segment electrofacies logs with a Gaussian HMM and HSMM",
+    "Simulate 3D facies with T-PROGS and MCRF, then compare fit_quality against the model"
   ],
   "extensions": {
     "com.openai": {
       "interface": {
         "displayName": "transiograms",
         "shortDescription": "Markov models of categories",
-        "longDescription": "How to write correct transiograms code: the kinds of object, the calls each one takes, and where to look up a signature in the installed package.",
+        "longDescription": "Write correct transiograms code for Markov chains, HMM/HSMM electrofacies segmentation, sojourn laws, transiograms, T-PROGS, MCRF, and MCP categorical simulation.",
         "developerName": "Gustavo Pretto Scholze",
         "category": "Coding",
         "websiteURL": "https://cratongen.github.io/transiograms/"
